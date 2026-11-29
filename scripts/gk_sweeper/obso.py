@@ -7,7 +7,8 @@ Coordinates follow plan 3-2: defending goal centre G = (0, 0), posts (0, +-3.66)
 attacking team attacks towards x = 0, pitch x in [0, 105], y in [-34, 34].
 
 Unresolved plan gaps are exposed as keyword switches whose default ``None`` raises
-``NotImplementedError`` (G-17, G-18, G-19, G-20, G-22 and NEW-1 ``integration_start``).
+``NotImplementedError`` (G-17, G-18, G-19, G-20, G-22, G-32, G-46 and NEW-1
+``integration_start``).
 """
 
 from __future__ import annotations
@@ -49,11 +50,14 @@ def make_grid():
 def ball_cell_index(ball_xy) -> int:
     """Flat index of the cell containing B; edges are assigned [lo, hi).
 
-    Balls outside the pitch are clipped to the nearest edge cell.
+    The far edges x = 105 and y = +34 belong to the last cell. A ball outside
+    [0, 105] x [-34, 34] raises ValueError (frequency is measured in S02).
     """
     bx, by = float(ball_xy[0]), float(ball_xy[1])
-    ix = int(np.clip(np.searchsorted(GRID_X_EDGES, bx, side="right") - 1, 0, NX - 1))
-    iy = int(np.clip(np.searchsorted(GRID_Y_EDGES, by, side="right") - 1, 0, NY - 1))
+    if not (GRID_X_EDGES[0] <= bx <= GRID_X_EDGES[-1] and GRID_Y_EDGES[0] <= by <= GRID_Y_EDGES[-1]):
+        raise ValueError(f"ball ({bx:.3f}, {by:.3f}) is outside the pitch [0, 105] x [-34, 34]")
+    ix = min(int(np.searchsorted(GRID_X_EDGES, bx, side="right")) - 1, NX - 1)
+    iy = min(int(np.searchsorted(GRID_Y_EDGES, by, side="right")) - 1, NY - 1)
     return ix * NY + iy
 
 
@@ -126,10 +130,18 @@ def _resolve_integration_start(laurie_shortcuts, integration_start):
 # ---------------------------------------------------------------------------
 # Motion model and PPCF (plan 4-2; LaurieOnTracking Metrica_PitchControl.py)
 # ---------------------------------------------------------------------------
-def time_to_intercept(cells, xy, v, params: PPCFParams):
-    """Arrival times (M, N): keep velocity for the reaction time, then run straight at vmax."""
+def time_to_intercept(cells, xy, v, params: PPCFParams, label: str = ""):
+    """Arrival times (M, N): keep velocity for the reaction time, then run straight at vmax.
+
+    NaN positions or velocities raise ValueError: plan 3-2 drops segments shorter than
+    7 frames, so a NaN velocity reaching OBSO is an upstream error.
+    """
     xy = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
-    v = np.nan_to_num(np.asarray(v, dtype=np.float64).reshape(-1, 2))
+    v = np.asarray(v, dtype=np.float64).reshape(-1, 2)
+    for name, arr in (("position", xy), ("velocity", v)):
+        bad = np.flatnonzero(~np.isfinite(arr).all(axis=1))
+        if bad.size:
+            raise ValueError(f"non-finite {name} for player row(s) {bad.tolist()} {label}".rstrip())
     r_react = xy + v * params.reaction_time
     d = np.hypot(cells[:, None, 0] - r_react[None, :, 0], cells[:, None, 1] - r_react[None, :, 1])
     return params.reaction_time + d / params.vmax
@@ -156,7 +168,8 @@ def _intercept_prob(T, tti, sigma_t):
 
 
 def ppcf_from_tti(t_ball, tti_att, tti_def, lam_def, params: PPCFParams, *,
-                  laurie_shortcuts: bool | None = None, integration_start: str | None = None):
+                  laurie_shortcuts: bool | None = None, integration_start: str | None = None,
+                  ppcf_overflow: str | None = None):
     """Integrate Spearman's eq. 3 per cell, vectorised over cells.
 
     t_ball (M,), tti_att (M, Na) and tti_def (M, Nd) arrival times; lam_def (M, Nd).
@@ -169,8 +182,12 @@ def ppcf_from_tti(t_ball, tti_att, tti_def, lam_def, params: PPCFParams, *,
     integration_start (NEW-1, only for laurie_shortcuts=False): 'ball_arrival' uses
     Laurie's time grid (first step at T = t_ball); 'zero' starts the grid at T = 0 and
     runs to t_ball + t_max.
+    ppcf_overflow (G-46): 'keep' returns Laurie's Euler result even if att + def > 1
+    (happens with the Spearman set and GK x3 in the box, lambda * dt = 0.82);
+    'normalize_if_over_1' divides both by their sum in cells where the sum exceeds 1.
     """
     start_mode = _resolve_integration_start(laurie_shortcuts, integration_start)
+    _require(ppcf_overflow, "G-46", ("keep", "normalize_if_over_1"))
     M = t_ball.shape[0]
     Na, Nd = tti_att.shape[1], tti_def.shape[1]
     dt = params.dt
@@ -229,6 +246,11 @@ def ppcf_from_tti(t_ball, tti_att, tti_def, lam_def, params: PPCFParams, *,
         i += 1
     p_att[idx] = tot_a
     p_def[idx] = tot_d
+    if ppcf_overflow == "normalize_if_over_1":
+        tot = p_att + p_def
+        over = tot > 1.0
+        p_att[over] /= tot[over]
+        p_def[over] /= tot[over]
     return p_att, p_def, not_conv
 
 
@@ -265,7 +287,9 @@ def transition(cells, area, ball_xy, control, sigma: float = cfg.T_SIGMA,
     d2 = (cells[:, 0] - ball_xy[0]) ** 2 + (cells[:, 1] - ball_xy[1]) ** 2
     t = np.exp(-0.5 * d2 / sigma ** 2) * np.power(control, alpha) * area
     s = t.sum()
-    return t / s if s > 0 else t
+    if not s > 0:
+        raise ValueError("transition weights sum to zero (C = 0 everywhere?)")
+    return t / s
 
 
 # ---------------------------------------------------------------------------
@@ -379,24 +403,41 @@ class _Prepared:
     xg_empty: np.ndarray
 
 
+def w_ball_speed(params: PPCFParams, rule: str | None) -> float:
+    """Ball speed used in t_avail of w (G-32).
+
+    'same_as_ppcf' uses params.ball_speed; 'fixed_15' uses 15 m/s. Both coincide when
+    params.ball_speed == 15, so None is accepted only in that case.
+    """
+    if rule is None:
+        if params.ball_speed == cfg.BALL_SPEED:
+            return cfg.BALL_SPEED
+        raise NotImplementedError("G-32 pending")
+    _require(rule, "G-32", ("same_as_ppcf", "fixed_15"))
+    return params.ball_speed if rule == "same_as_ppcf" else cfg.BALL_SPEED
+
+
 def prepare_frame(frame: Frame, p_shot: ArrayOrFn, xg_set: ArrayOrFn, xg_empty: ArrayOrFn,
                   params: PPCFParams, *, ball_cell_eval_at_B: bool | None = None,
+                  w_ball_speed_rule: str | None = None,
                   tau: float = cfg.TAU, v_shot: float = cfg.V_SHOT) -> _Prepared:
     """Depth-independent quantities, including the 21-player arrival-time cache."""
     _require(ball_cell_eval_at_B, "G-19", (True, False))
+    v_ball_w = w_ball_speed(params, w_ball_speed_rule)
+    label = f"(frame {frame.meta.get('frame_id', '?')})"
     cells, area = make_grid()
     ball = np.asarray(frame.ball_xy, dtype=np.float64)
     bidx = ball_cell_index(ball)
     t_ball = np.hypot(cells[:, 0] - ball[0], cells[:, 1] - ball[1]) / params.ball_speed
-    tti_att = time_to_intercept(cells, frame.att_xy, frame.att_v, params)
-    tti_def = time_to_intercept(cells, frame.def_xy, frame.def_v, params)  # GK column overwritten per depth
+    tti_att = time_to_intercept(cells, frame.att_xy, frame.att_v, params, f"attacking {label}")
+    tti_def = time_to_intercept(cells, frame.def_xy, frame.def_v, params, f"defending {label}")  # GK column overwritten per depth
     lam_def = defender_lambdas(cells, tti_def.shape[1], frame.gk_index, params)
     r_eval = cells.copy()
     if ball_cell_eval_at_B:
         r_eval[bidx] = ball
     tau_cell = np.full(cells.shape[0], tau)
     tau_cell[bidx] = cfg.TAU_CARRIER
-    t_av = t_available(r_eval, ball, tau_cell, params.ball_speed, v_shot)
+    t_av = t_available(r_eval, ball, tau_cell, v_ball_w, v_shot)
     ps = _eval_model(p_shot, cells, ball, bidx, ball_cell_eval_at_B, "p_shot")
     xs = _eval_model(xg_set, cells, ball, bidx, ball_cell_eval_at_B, "xg_set")
     xe = _eval_model(xg_empty, cells, ball, bidx, ball_cell_eval_at_B, "xg_empty")
@@ -407,6 +448,7 @@ def evaluate_gk_state(frame: Frame, prep: _Prepared, gk_xy, gk_v, params: PPCFPa
                       c: float, s_w: float, b: float,
                       laurie_shortcuts: bool | None = None, integration_start: str | None = None,
                       exempt_ball_carrier: bool | None = None,
+                      ppcf_overflow: str | None = None,
                       a_radius: float = cfg.A_RADIUS, t_sigma: float = cfg.T_SIGMA,
                       t_alpha: float = cfg.T_ALPHA, return_maps: bool = False):
     """O, sum T*C and T*C-weighted mean w for one GK position/velocity."""
@@ -415,13 +457,15 @@ def evaluate_gk_state(frame: Frame, prep: _Prepared, gk_xy, gk_v, params: PPCFPa
     def_xy = np.array(frame.def_xy, dtype=np.float64)
     def_xy[frame.gk_index] = gk_xy
     tti_def = prep.tti_def_all.copy()
-    tti_def[:, frame.gk_index] = time_to_intercept(prep.cells, gk_xy, gk_v, params)[:, 0]
+    tti_def[:, frame.gk_index] = time_to_intercept(
+        prep.cells, gk_xy, gk_v, params, f"GK (frame {frame.meta.get('frame_id', '?')})")[:, 0]
     keep = onside_mask(frame.att_xy, def_xy, frame.ball_xy, frame.carrier_index,
                        exempt_ball_carrier=exempt_ball_carrier)
     tti_att = prep.tti_att_all[:, keep]
     C, Cd, nc = ppcf_from_tti(prep.t_ball, tti_att, tti_def, prep.lam_def, params,
                               laurie_shortcuts=laurie_shortcuts,
-                              integration_start=integration_start)
+                              integration_start=integration_start,
+                              ppcf_overflow=ppcf_overflow)
     T = transition(prep.cells, prep.area, frame.ball_xy, C, t_sigma, t_alpha)
     t_need = dist_to_A(gk_xy[None, :], prep.r_eval, radius=a_radius) / cfg.GK_SPEED
     w = return_failure_prob(t_need, prep.t_avail, c, s_w)
@@ -445,6 +489,8 @@ def counterfactual_curve(frame: Frame, p_shot: ArrayOrFn, xg_set: ArrayOrFn,
                          exempt_ball_carrier: bool | None = None,
                          ball_cell_eval_at_B: bool | None = None,
                          dobs_mode: str | None = None,
+                         ppcf_overflow: str | None = None,
+                         w_ball_speed_rule: str | None = None,
                          step: int = cfg.DEPTH_GRID_STEP,
                          a_radius: float = cfg.A_RADIUS, tau: float = cfg.TAU,
                          v_shot: float = cfg.V_SHOT, t_sigma: float = cfg.T_SIGMA,
@@ -458,12 +504,14 @@ def counterfactual_curve(frame: Frame, p_shot: ArrayOrFn, xg_set: ArrayOrFn,
     _resolve_integration_start(laurie_shortcuts, integration_start)
     _require(exempt_ball_carrier, "G-18", (True, False))
     _require(dobs_mode, "G-20", ("projected", "observed"))
+    _require(ppcf_overflow, "G-46", ("keep", "normalize_if_over_1"))
     depths = depth_grid(frame.ball_xy, step)
     prep = prepare_frame(frame, p_shot, xg_set, xg_empty, params,
-                         ball_cell_eval_at_B=ball_cell_eval_at_B, tau=tau, v_shot=v_shot)
+                         ball_cell_eval_at_B=ball_cell_eval_at_B,
+                         w_ball_speed_rule=w_ball_speed_rule, tau=tau, v_shot=v_shot)
     kw = dict(c=c, s_w=s_w, b=b, laurie_shortcuts=laurie_shortcuts,
               integration_start=integration_start, exempt_ball_carrier=exempt_ball_carrier,
-              a_radius=a_radius, t_sigma=t_sigma, t_alpha=t_alpha)
+              ppcf_overflow=ppcf_overflow, a_radius=a_radius, t_sigma=t_sigma, t_alpha=t_alpha)
     zero_v = np.zeros(2)
     rows = [evaluate_gk_state(frame, prep, gk_position(frame.ball_xy, d), zero_v, params, **kw)
             for d in depths]
@@ -490,4 +538,8 @@ def counterfactual_curve(frame: Frame, p_shot: ArrayOrFn, xg_set: ArrayOrFn,
         "O_obs": obs["O"],
         "sum_TC_obs": obs["sum_TC"],
         "mean_w_obs": obs["mean_w"],
+        "n_not_converged_obs": obs["n_not_converged"],
+        # S11 must stop if this is nonzero (cells that hit t_max before reaching 0.99).
+        "n_not_converged_total": int(sum(r["n_not_converged"] for r in rows)
+                                     + obs["n_not_converged"]),
     }
