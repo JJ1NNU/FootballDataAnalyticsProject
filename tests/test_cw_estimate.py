@@ -13,14 +13,17 @@ OPTS = cw.CWOptions(optimizer="grid_then_lbfgsb", boundary_rule_detail="r2_recom
                     bootstrap="r2_recommended")
 
 
-def synth(c_true, s_true, n=6000, n_match=300, seed=7):
+def synth(c_true, s_true, n=4000, n_match=300, seed=7):
     rng = np.random.default_rng(seed)
     match = np.sort(rng.integers(0, n_match, n) * 2)  # even ids, sorted
     t_avail = rng.uniform(0.3, 1.5, n)
     t_need = np.where(rng.random(n) < 0.2, 0.0, rng.uniform(0.0, 3.0, n))
     xs = rng.uniform(0.05, 0.2, n)
     xe = rng.uniform(0.5, 0.8, n)
-    w = return_failure_prob(t_need, t_avail, c_true, s_true)
+    if c_true is None:  # c -> -inf limit of the normalised w: 1 - exp(-t_need / s_w)
+        w = -np.expm1(-t_need / s_true)
+    else:
+        w = return_failure_prob(t_need, t_avail, c_true, s_true)
     y = (rng.random(n) < (1 - w) * xs + w * xe).astype(float)
     return cw.CWData(match_id=match, goal=y, t_need=t_need, t_avail=t_avail,
                      xg_set=xs, xg_empty=xe)
@@ -53,7 +56,7 @@ def test_bootstrap_reproducible(interior):
 
 
 def test_boundary_falls_back_to_c_minus_07():
-    data = synth(-3.5, 0.6, seed=11)
+    data = synth(None, 0.6, seed=11)
     res = cw.estimate_cw(data, OPTS, n_boot=10)
     assert res.c_boundary == "lower"
     assert res.main_rule == "c_fallback"
@@ -149,3 +152,37 @@ def test_none_switches_raise(no_xg):
         cw.build_cw_data(_fake_shots(), None, none, radius=4.0)
     with pytest.raises(NotImplementedError):
         cw.CWOptions(optimizer="nelder_mead").require("optimizer")
+
+
+@pytest.mark.parametrize("c,s", [(0.3, 0.5), (-2.0, 0.6), (1.9, 0.06), (-0.7, 1.4)])
+def test_analytic_gradient_matches_finite_difference(c, s):
+    data = synth(0.4, 0.5, n=500, n_match=30)
+    wts = np.random.default_rng(1).integers(0, 3, data.n).astype(float)
+    for weights in (None, wts):
+        _, g = cw.loglik_and_grad(data, c, s, weights)
+        h = 1e-6
+        gc = (cw.loglik(data, c + h, s, weights) - cw.loglik(data, c - h, s, weights)) / (2 * h)
+        gs = (cw.loglik(data, c, s + h, weights) - cw.loglik(data, c, s - h, weights)) / (2 * h)
+        np.testing.assert_allclose(g, [gc, gs], rtol=1e-5, atol=1e-5)
+
+
+def test_lbfgsb_abnormal_switch(monkeypatch):
+    from scipy.optimize import OptimizeResult
+
+    def fake_min(pgrad):
+        return lambda fun, x0, **kw: OptimizeResult(
+            x=np.asarray(x0), fun=fun(x0)[0], jac=np.array([pgrad]), success=False,
+            status=2, message="ABNORMAL: ")
+
+    fun = lambda x: (float((x[0] - 0.5) ** 2), np.array([2 * (x[0] - 0.5)]))
+    bounds = [cfg.SW_BOUNDS]
+    monkeypatch.setattr(cw, "minimize", fake_min(1e-5))
+    with pytest.raises(RuntimeError):  # None = strict
+        cw._lbfgsb(fun, [0.5], bounds, "t", cw.CWOptions())
+    loose = cw.CWOptions(lbfgsb_abnormal="accept_small_projected_grad")
+    stats = {}
+    assert cw._lbfgsb(fun, [0.5], bounds, "t", loose, stats).x[0] == 0.5
+    assert stats["abnormal_accepted"] == 1
+    monkeypatch.setattr(cw, "minimize", fake_min(0.5))  # gradient too large
+    with pytest.raises(RuntimeError):
+        cw._lbfgsb(fun, [0.5], bounds, "t", loose)

@@ -17,6 +17,12 @@ None and a code path that needs a None switch raises NotImplementedError.
     boundary_rule_detail    G-14      'r2_recommended'
     bootstrap               G-13      'r2_recommended'
     radius_variant_refit_xg G-30(3)   True | False   (only needed when radius != 6)
+    lbfgsb_abnormal         NEW-1     'accept_small_projected_grad'
+        L-BFGS-B can stop with status 2 ("ABNORMAL", line search cannot decrease the
+        objective) when the start is already optimal to floating-point precision.
+        None = strict: treat it as a convergence failure (RuntimeError). The value
+        accepts it only if max |projected gradient| <= ABNORMAL_PGRAD_TOL and the
+        objective is not worse than the grid start.
 
 Plan-body rules implemented without a switch (plan 4-4):
   * c estimate on a bound  -> main setting c = -0.7 and the s_w MLE at that c;
@@ -52,6 +58,7 @@ from .obso import return_failure_prob, t_available
 GRID_STEP = 0.01  # G-15 (R2): 0.01 s grid on both c and s_w
 BOUNDARY_TOL = 1e-3  # G-14 (1) (R2): within 1e-3 s of a bound = "touching"
 BOOT_CI = (2.5, 97.5)  # G-13 (R2): percentile 95% interval
+ABNORMAL_PGRAD_TOL = 1e-3  # NEW-1 candidate (log-likelihood units per second)
 PROB_GUARD = 1e-15  # numerical guard for log(p) only (p is a mix of xG values in (0, 1))
 
 _ALLOWED = {
@@ -59,6 +66,7 @@ _ALLOWED = {
     "boundary_rule_detail": ("r2_recommended",),
     "bootstrap": ("r2_recommended",),
     "radius_variant_refit_xg": (True, False),
+    "lbfgsb_abnormal": ("accept_small_projected_grad",),
 }
 
 
@@ -70,6 +78,7 @@ class CWOptions:
     boundary_rule_detail: str | None = None  # G-14 (1)-(4)
     bootstrap: str | None = None  # G-13
     radius_variant_refit_xg: bool | None = None  # G-30 (3)
+    lbfgsb_abnormal: str | None = None  # NEW-1 (None = strict, RuntimeError)
 
     def require(self, name: str):
         value = getattr(self, name)
@@ -201,6 +210,41 @@ def loglik(data: CWData, c: float, s_w: float, weights=None) -> float:
     return float(ll.sum() if weights is None else np.dot(weights, ll))
 
 
+def loglik_and_grad(data: CWData, c: float, s_w: float, weights=None):
+    """Log-likelihood and its analytic gradient (d/dc, d/ds_w) for L-BFGS-B.
+
+    w = 1 - A_- / A with A = sigma(-z0), A_- = sigma(-z) (denominator floored at
+    cfg.W_DENOM_FLOOR as in obso.return_failure_prob). The value is computed with
+    ``loglik`` itself, so it is identical to the grid stage.
+    """
+    from scipy.special import expit
+
+    ta, tn = data.t_avail, data.t_need
+    z = (tn - ta - c) / s_w
+    z0 = (-ta - c) / s_w
+    a, am = expit(-z0), expit(-z)
+    sa, sam = expit(z0), expit(z)  # 1 - a, 1 - am without cancellation
+    floored = a < cfg.W_DENOM_FLOOR
+    den = np.maximum(a, cfg.W_DENOM_FLOOR)
+    w = (a - am) / den
+    # d(-z)/dc = d(-z0)/dc = 1/s ; d(-z)/ds = z/s ; d(-z0)/ds = z0/s
+    dw = []
+    for dmz, dmz0 in ((1.0 / s_w, 1.0 / s_w), (z / s_w, z0 / s_w)):
+        d_a = a * sa * dmz0
+        d_am = am * sam * dmz
+        g_reg = -(am / den) * (sam * dmz - sa * dmz0)
+        g_flo = (d_a - d_am) / cfg.W_DENOM_FLOOR
+        dw.append(np.where(floored, g_flo, g_reg))
+    p_raw = (1.0 - w) * data.xg_set + w * data.xg_empty
+    p = np.clip(p_raw, PROB_GUARD, 1.0 - PROB_GUARD)
+    y = data.goal
+    dll_dp = np.where(p == p_raw, y / p - (1.0 - y) / (1.0 - p), 0.0)
+    k = dll_dp * (data.xg_empty - data.xg_set)
+    wt = np.ones_like(y) if weights is None else np.asarray(weights, dtype=np.float64)
+    grad = np.array([np.dot(wt, k * dw[0]), np.dot(wt, k * dw[1])])
+    return loglik(data, c, s_w, weights), grad
+
+
 def loglik_w0(data: CWData, weights=None) -> float:
     """Reference log-likelihood with w = 0 (xG_set only)."""
     p = np.clip(data.xg_set, PROB_GUARD, 1.0 - PROB_GUARD)
@@ -230,24 +274,50 @@ def grid_match_loglik(data: CWData, c_grid: np.ndarray, s_grid: np.ndarray) -> n
 # ---------------------------------------------------------------------------
 # Optimisation (G-15)
 # ---------------------------------------------------------------------------
-def _lbfgsb(fun, x0, bounds, what: str):
-    res = minimize(fun, np.asarray(x0, dtype=np.float64), method="L-BFGS-B", bounds=bounds)
-    if not res.success:
-        raise RuntimeError(f"L-BFGS-B did not converge for {what}: {res.message} "
-                           "(plan has no remedy: stop).")
-    return res
+def _projected_grad(x, g, bounds) -> np.ndarray:
+    lo = np.array([b[0] for b in bounds])
+    hi = np.array([b[1] for b in bounds])
+    return x - np.clip(x - g, lo, hi)
 
 
-def refine_joint(data: CWData, c0: float, s0: float, weights=None) -> tuple[float, float, float]:
+def _lbfgsb(fun, x0, bounds, what: str, opts: CWOptions, stats: dict | None = None):
+    """``fun`` returns (objective, gradient). Non-convergence -> RuntimeError (plan has
+    no remedy), except an ABNORMAL stop accepted under the NEW-1 switch."""
+    x0 = np.asarray(x0, dtype=np.float64)
+    res = minimize(fun, x0, method="L-BFGS-B", jac=True, bounds=bounds)
+    if res.success:
+        return res
+    if res.status == 2 and opts.lbfgsb_abnormal is not None:
+        opts.require("lbfgsb_abnormal")
+        f0 = fun(x0)[0]
+        pg = np.max(np.abs(_projected_grad(res.x, res.jac, bounds)))
+        if pg <= ABNORMAL_PGRAD_TOL and res.fun <= f0:
+            if stats is not None:
+                stats["abnormal_accepted"] = stats.get("abnormal_accepted", 0) + 1
+                stats["max_pgrad_accepted"] = max(stats.get("max_pgrad_accepted", 0.0), float(pg))
+            return res
+    raise RuntimeError(f"L-BFGS-B did not converge for {what}: status {res.status} "
+                       f"{res.message} (plan has no remedy: stop; see CWOptions.lbfgsb_abnormal).")
+
+
+def refine_joint(data: CWData, c0: float, s0: float, opts: CWOptions, weights=None,
+                 stats: dict | None = None) -> tuple[float, float, float]:
     """L-BFGS-B from a grid start inside the plan bounds; returns (c, s_w, loglik)."""
-    res = _lbfgsb(lambda x: -loglik(data, x[0], x[1], weights), [c0, s0],
-                  [cfg.C_BOUNDS, cfg.SW_BOUNDS], "(c, s_w)")
+    def fun(x):
+        ll, g = loglik_and_grad(data, x[0], x[1], weights)
+        return -ll, -g
+
+    res = _lbfgsb(fun, [c0, s0], [cfg.C_BOUNDS, cfg.SW_BOUNDS], "(c, s_w)", opts, stats)
     return float(res.x[0]), float(res.x[1]), float(-res.fun)
 
 
-def refine_sw(data: CWData, c: float, s0: float, weights=None) -> tuple[float, float]:
-    res = _lbfgsb(lambda x: -loglik(data, c, x[0], weights), [s0], [cfg.SW_BOUNDS],
-                  f"s_w at c={c}")
+def refine_sw(data: CWData, c: float, s0: float, opts: CWOptions, weights=None,
+              stats: dict | None = None) -> tuple[float, float]:
+    def fun(x):
+        ll, g = loglik_and_grad(data, c, x[0], weights)
+        return -ll, -g[1:]
+
+    res = _lbfgsb(fun, [s0], [cfg.SW_BOUNDS], f"s_w at c={c}", opts, stats)
     return float(res.x[0]), float(-res.fun)
 
 
@@ -273,7 +343,7 @@ class _Grid:
 
 
 def fit_joint(data: CWData, opts: CWOptions, grid: _Grid | None = None,
-              match_counts=None) -> dict:
+              match_counts=None, stats: dict | None = None) -> dict:
     """Joint MLE of (c, s_w): 0.01 s global grid, then L-BFGS-B (G-15)."""
     opts.require("optimizer")
     grid = grid or _Grid(data)
@@ -283,13 +353,13 @@ def fit_joint(data: CWData, opts: CWOptions, grid: _Grid | None = None,
     if match_counts is not None:
         _, idx, _ = data.match_index()
         weights = np.asarray(match_counts, dtype=np.float64)[idx]
-    c, s, ll = refine_joint(data, grid.c[i], grid.s[j], weights)
+    c, s, ll = refine_joint(data, grid.c[i], grid.s[j], opts, weights, stats)
     return {"c": c, "s_w": s, "loglik": ll,
             "grid_c": float(grid.c[i]), "grid_s_w": float(grid.s[j]), "grid_loglik": float(L[j, i])}
 
 
 def fit_sw_at_c(data: CWData, c: float, opts: CWOptions, grid: _Grid | None = None,
-                match_counts=None) -> dict:
+                match_counts=None, stats: dict | None = None) -> dict:
     """Profile MLE of s_w at fixed c (grid column, then L-BFGS-B), used for c = -0.7."""
     opts.require("optimizer")
     grid = grid or _Grid(data)
@@ -299,7 +369,7 @@ def fit_sw_at_c(data: CWData, c: float, opts: CWOptions, grid: _Grid | None = No
     if match_counts is not None:
         _, idx, _ = data.match_index()
         weights = np.asarray(match_counts, dtype=np.float64)[idx]
-    s, ll = refine_sw(data, c, grid.s[j], weights)
+    s, ll = refine_sw(data, c, grid.s[j], opts, weights, stats)
     return {"c": float(c), "s_w": s, "loglik": ll, "grid_s_w": float(grid.s[j])}
 
 
@@ -332,12 +402,13 @@ def bootstrap(data: CWData, opts: CWOptions, grid: _Grid | None = None,
     n = cfg.BOOTSTRAP_N if n_boot is None else int(n_boot)
     rng = np.random.default_rng(seed)
     cs, ss, sf = np.empty(n), np.empty(n), np.empty(n)
+    stats: dict = {}
     for b in range(n):
         draw = rng.integers(0, grid.n_match, size=grid.n_match)
         counts = np.bincount(draw, minlength=grid.n_match)
-        fj = fit_joint(data, opts, grid, counts)
+        fj = fit_joint(data, opts, grid, counts, stats)
         cs[b], ss[b] = fj["c"], fj["s_w"]
-        sf[b] = fit_sw_at_c(data, cfg.C_FALLBACK, opts, grid, counts)["s_w"]
+        sf[b] = fit_sw_at_c(data, cfg.C_FALLBACK, opts, grid, counts, stats)["s_w"]
     with np.errstate(invalid="ignore", divide="ignore"):
         rho = float(np.corrcoef(cs, ss)[0, 1]) if np.std(cs) > 0 and np.std(ss) > 0 else float("nan")
     return {
@@ -347,6 +418,7 @@ def bootstrap(data: CWData, opts: CWOptions, grid: _Grid | None = None,
         "s_w_at_c_fallback_ci": tuple(float(v) for v in np.percentile(sf, BOOT_CI)),
         "rho": rho,
         "c_lower_bound_share": float(np.mean(cs - cfg.C_BOUNDS[0] <= BOUNDARY_TOL)),
+        "optimizer_stats": stats,
         "samples": {"c": cs, "s_w": ss, "s_w_at_c_fallback": sf},
     }
 
@@ -393,14 +465,15 @@ def estimate_cw(data: CWData, opts: CWOptions, n_boot: int | None = None) -> CWR
     opts.require("boundary_rule_detail")
     opts.require("bootstrap")
     grid = _Grid(data)
-    est = fit_joint(data, opts, grid)
+    stats: dict = {}
+    est = fit_joint(data, opts, grid, stats=stats)
     c_side = boundary_side(est["c"], cfg.C_BOUNDS, opts)
     s_side = boundary_side(est["s_w"], cfg.SW_BOUNDS, opts)
     notes = []
     if s_side is not None:  # G-14 (2): report only, keep the estimate
         notes.append(f"s_w estimate on the {s_side} bound (reported, kept; G-14 (2)).")
     if c_side is not None:  # plan 4-4: c = -0.7 and the s_w MLE at that c
-        prof = fit_sw_at_c(data, cfg.C_FALLBACK, opts, grid)
+        prof = fit_sw_at_c(data, cfg.C_FALLBACK, opts, grid, stats=stats)
         c_main, s_main, ll_main, rule = cfg.C_FALLBACK, prof["s_w"], prof["loglik"], "c_fallback"
         variant = {"c": est["c"], "s_w": est["s_w"], "loglik": est["loglik"]}  # G-14 (4)
         notes.append(f"c estimate on the {c_side} bound -> c = {cfg.C_FALLBACK} (plan 4-4).")
@@ -410,6 +483,8 @@ def estimate_cw(data: CWData, opts: CWOptions, n_boot: int | None = None) -> CWR
         c_main, s_main, ll_main, rule = est["c"], est["s_w"], est["loglik"], "estimate"
         variant = None
     boot = bootstrap(data, opts, grid, n_boot)
+    if stats:
+        notes.append(f"point-estimate optimizer stats (NEW-1): {stats}")
     sens, sens_rule = c_sensitivity(c_main, c_side is not None, boot["rho"], boot["c_ci"], opts)
     if np.isfinite(boot["rho"]) and abs(boot["rho"]) > cfg.RHO_C_SW_THRESHOLD:
         notes.append(f"|rho(c, s_w)| = {abs(boot['rho']):.3f} > 0.9.")
