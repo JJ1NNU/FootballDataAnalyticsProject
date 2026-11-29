@@ -1,0 +1,2 @@
+near {'n': 49461, 'line_is_2nd': '45498 (91.99%)', 'line_is_ball': '1248 (2.52%)', 'line_is_half': '2715 (5.49%)', 'gk_ahead_of_L': '29 (0.06%)', 'line_ne_L': '3990 (8.07%)', 'carrier_in_band': '3339 (6.75%)', 'diff_line_only': '68 (0.14%)', 'diff_carrier_only': '3339 (6.75%)'}
+near&|B|>=30 {'n': 46725, 'line_is_2nd': '43478 (93.05%)', 'line_is_ball': '532 (1.14%)', 'line_is_half': '2715 (5.81%)', 'gk_ahead_of_L': '4 (0.01%)', 'line_ne_L': '3251 (6.96%)', 'carrier_in_band': '2018 (4.32%)', 'diff_line_only': '66 (0.14%)', 'diff_carrier_only': '2018 (4.32%)'}

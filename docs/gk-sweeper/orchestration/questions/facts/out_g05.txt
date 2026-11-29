@@ -1,0 +1,8 @@
+near frames 49461 nearest-of-22 is defender: 4.11%
+near&|B|>=30 frames 46725 nearest-of-22 is defender: 3.68%
+near n 49461 mean a 1.420 b 1.456 b(0.2 margin) 1.489
+  a vs b: differ 9.61%, mean(b-a) 0.036, mean|b-a| 0.097, dist of b-a {np.int64(-3): np.int64(3), np.int64(-2): np.int64(33), np.int64(-1): np.int64(1440), np.int64(0): np.int64(44706), np.int64(1): np.int64(3279)}
+  a vs b_margin: differ 7.13%, mean(b-a) 0.069, mean|b-a| 0.071, dist of b-a {np.int64(-1): np.int64(64), np.int64(0): np.int64(45932), np.int64(1): np.int64(3465)}
+near&|B|>=30 n 46725 mean a 1.407 b 1.418 b(0.2 margin) 1.450
+  a vs b: differ 7.34%, mean(b-a) 0.011, mean|b-a| 0.074, dist of b-a {np.int64(-3): np.int64(3), np.int64(-2): np.int64(30), np.int64(-1): np.int64(1412), np.int64(0): np.int64(43296), np.int64(1): np.int64(1984)}
+  a vs b_margin: differ 4.58%, mean(b-a) 0.043, mean|b-a| 0.046, dist of b-a {np.int64(-1): np.int64(62), np.int64(0): np.int64(44583), np.int64(1): np.int64(2080)}
