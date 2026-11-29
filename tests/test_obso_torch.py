@@ -110,8 +110,8 @@ def test_matches_cpu_reference(computed, name):
     d, rel = _err(o_got, o_ref)
     tc_d, tc_rel = _err(np.concatenate([np.r_[g["sum_TC"], g["sum_TC_obs"]] for g in got]),
                         np.concatenate([np.r_[r["sum_TC"], r["sum_TC_obs"]] for r in ref]))
-    mw_d, _ = _err(np.concatenate([np.r_[g["mean_w"], g["mean_w_obs"]] for g in got]),
-                   np.concatenate([np.r_[r["mean_w"], r["mean_w_obs"]] for r in ref]))
+    mw_ref = np.concatenate([np.r_[r["mean_w"], r["mean_w_obs"]] for r in ref])
+    mw_d, _ = _err(np.concatenate([np.r_[g["mean_w"], g["mean_w_obs"]] for g in got]), mw_ref)
     print(f"\n[{name}] n={o_ref.size} O range [{o_ref.min():.2e}, {o_ref.max():.2e}] "
           f"max|dO|={d.max():.3e} max rel={rel.max():.3e} "
           f"abs<=1e-7: {bool((d <= ABS_PLAN).all())} rel<=1e-5: "
@@ -120,7 +120,7 @@ def test_matches_cpu_reference(computed, name):
     assert np.all(d <= REL * np.abs(o_ref) + ABS_FLOOR)
     assert np.all(tc_d <= REL * np.abs(np.concatenate(
         [np.r_[r["sum_TC"], r["sum_TC_obs"]] for r in ref])) + ABS_FLOOR)
-    assert mw_d.max() <= 1e-6
+    assert np.all(mw_d <= REL * np.abs(mw_ref) + ABS_FLOOR)
     for r, g in zip(ref, got):
         assert np.array_equal(r["depths"], g["depths"])
         assert np.array_equal(r["n_not_converged"], g["n_not_converged"])
