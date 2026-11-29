@@ -14,7 +14,7 @@
 ### S01 · 환경·코드 골격·원자료 확보
 1. **담당:** data-engineer. 감사는 spec-auditor가 맡는다.
 2. **할 일:**
-   - `requirements.txt`를 만든다. kloppy 3.19.1, pygam, statsmodels, scipy, pyarrow, statsbombpy, pytest의 버전을 고정하고, GPU용 torch는 Kaggle 기본 버전을 기록한다.
+   - `requirements.txt`를 만든다. kloppy 3.19.1, pygam, statsmodels, scipy, pyarrow, statsbombpy, pytest의 버전을 고정하고, GPU용 torch의 Kaggle 기본 버전은 토큰을 등록한 뒤 S10에서 기록한다.
    - `scripts/gk_sweeper/`에 기획서 8절의 파일 골격과 공통 설정(`config.py`: 시드, 경로, 파라미터 표)을 만든다. `tests/`도 만든다.
    - IDSSE 7경기의 트래킹, 이벤트, 메타데이터를 `data/raw/`에 받는다. StatsBomb 2015/16 프리미어리그 원본 이벤트도 받는다.
    - 기획서 3-1절의 실측 사실을 다시 확인한다. 7경기 모두 105 × 68 m인지, 선발 골키퍼 10명, 슈팅 100,864행.
