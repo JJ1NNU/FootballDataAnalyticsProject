@@ -1,0 +1,284 @@
+"""Synthetic-data tests for load_frames (plan 3-2, 3-3, 3-4)."""
+
+import dataclasses
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from gk_sweeper import load_frames as LF
+
+DECIDED = LF.FrameOptions(
+    player_count_rule="red_card_adjusted", sg_polyorder=1, speed_clip="magnitude",
+    flicker_no_prev="merge_next", window_anchor="timestamp", carrier_pool="attacking",
+    near_line_def="plan42_excl_carrier", fix_misassigned_period=True,
+    seq_break_on_missing=False, attacking_team_source="sequence",
+)
+
+
+# --- coordinates and rotation -------------------------------------------------
+def test_to_pitch_xy():
+    X, Y = LF.to_pitch_xy([0.0, 1.0, 0.5], [0.5, 0.0, 1.0])
+    assert np.allclose(X, [0, 105, 52.5]) and np.allclose(Y, [0, -34, 34])
+
+
+def test_rotation_round_trip_and_goal():
+    rng = np.random.default_rng(2026)
+    x, y = rng.uniform(0, 105, 50), rng.uniform(-34, 34, 50)
+    f = rng.random(50) < 0.5
+    x2, y2 = LF.rotate_xy(*LF.rotate_xy(x, y, f), f)
+    assert np.allclose(x2, x) and np.allclose(y2, y)
+    # goal defended at +x (105, 0) maps to G = (0, 0); posts (105, +-3.66) -> (0, -+3.66)
+    gx, gy = LF.rotate_xy(np.array([105.0, 105.0, 105.0]), np.array([0.0, 3.66, -3.66]), np.ones(3, bool))
+    assert np.allclose(gx, 0) and np.allclose(gy, [0, -3.66, 3.66])
+
+
+def test_flip_table_and_frame_flip():
+    # team 0 GK at x=100 in period 1, x=5 in period 2; team 1 opposite
+    period = np.r_[np.ones(10), np.full(10, 2)].astype(int)
+    X = np.zeros((20, 2))
+    X[:10, 0], X[10:, 0] = 100, 5
+    X[:10, 1], X[10:, 1] = 5, 100
+    flip, _ = LF.gk_flip_table(X, period, np.ones(20, bool), {0: 0, 1: 1})
+    assert flip == {(0, 1): True, (0, 2): False, (1, 1): False, (1, 2): True}
+    def_team = np.r_[np.zeros(5), np.ones(5), np.zeros(5), np.ones(5)].astype(int)
+    f = LF.frame_flip(def_team, period, flip)
+    assert f.tolist() == [True] * 5 + [False] * 10 + [True] * 5
+    # after rotation each defending GK sits near x = 0
+    xr, _ = LF.rotate_xy(X[np.arange(20), def_team], np.zeros(20), f)
+    assert (xr <= 5).all()
+
+
+def test_flip_table_all_vs_alive_disagree_raises():
+    X = np.r_[np.full(10, 100.0), np.full(5, 5.0)][:, None].repeat(2, 1)
+    alive = np.r_[np.zeros(10, bool), np.ones(5, bool)]
+    with pytest.raises(ValueError):
+        LF.gk_flip_table(X, np.ones(15, int), alive, {0: 0, 1: 1})
+
+
+def test_rotate_events_follows_non_owner():
+    md = _synthetic_match()
+    flip = {(0, 1): True, (1, 1): False}
+    ev = pd.DataFrame(dict(period=[1, 1], ts=[0.0, 1.0], x_m=[100.0, 100.0], y_m=[10.0, 10.0],
+                           end_x_m=[np.nan, np.nan], end_y_m=[np.nan, np.nan]))
+    md.own[:] = 1  # team 1 owns -> defending team 0 -> flipped
+    out = LF.rotate_events(ev, md, flip)
+    assert np.allclose(out["x_rot"], 5.0) and np.allclose(out["y_rot"], -10.0)
+
+
+# --- goalkeepers, missing filter, dismissals -----------------------------------
+def test_identify_goalkeepers():
+    team = [0, 0, 0, 1, 1, 1]
+    pos = ["Goalkeeper", "Left Back", "Goalkeeper", "Striker", "Goalkeeper", "Goalkeeper"]
+    start = [False, True, True, True, True, False]
+    assert LF.identify_goalkeepers(team, pos, start) == {0: 2, 1: 4}
+    with pytest.raises(ValueError):
+        LF.identify_goalkeepers(team, pos, [True] * 6)
+
+
+def test_expected_counts_after_dismissal():
+    period = np.array([1, 1, 1, 2, 2])
+    ts = np.array([0.0, 10.0, 20.0, 0.0, 5.0])
+    cards = [(1, 1, 10.0), (0, 2, 5.0)]
+    e = LF.expected_counts(period, ts, cards, "red_card_adjusted")
+    assert e[1].tolist() == [11, 10, 10, 10, 10]
+    assert e[0].tolist() == [11, 11, 11, 11, 10]
+    lit = LF.expected_counts(period, ts, cards, "literal")
+    assert (lit[0] == 11).all() and (lit[1] == 11).all()
+
+
+def test_dismissals_and_period_fix():
+    ev = pd.DataFrame(dict(type=["CARD", "CARD", "CARD", "PASS"], period=[1, 2, 2, 2],
+                           ts=[5.0, -1000.0, 30.0, 1.0], team=[0, 1, 0, 1],
+                           card=["FIRST_YELLOW", "RED", "SECOND_YELLOW", None]))
+    per = [(1, "2023-01-01T15:30:00+00:00", "2023-01-01T16:15:00+00:00"),
+           (2, "2023-01-01T16:30:00+00:00", "2023-01-01T17:15:00+00:00")]
+    fixed = LF.fix_event_periods(ev, per, True)
+    assert fixed.loc[1, "period"] == 1 and fixed.loc[1, "ts"] == pytest.approx(3600 - 1000)
+    assert LF.dismissals(fixed) == [(1, 1, 2600.0), (0, 2, 30.0)]
+    assert LF.fix_event_periods(ev, per, False).loc[1, "period"] == 2
+
+
+def test_missing_filter():
+    X = np.zeros((3, 4))
+    team = np.array([0, 0, 1, 1])
+    X[1, 3] = np.nan  # team 1 GK missing
+    X[2, 2] = np.nan  # team 1 field player missing
+    exp = {0: np.full(3, 2), 1: np.array([2, 2, 1])}
+    gk_ok, cnt_ok = LF.missing_filter(X, team, {0: 0, 1: 3}, exp)
+    assert gk_ok.tolist() == [True, False, True]
+    assert cnt_ok.tolist() == [True, False, True]
+
+
+# --- velocity -----------------------------------------------------------------
+def test_sg_velocity_linear_and_segments():
+    n = 20
+    t = np.arange(n) * 0.04
+    X = np.c_[3.0 * t, 3.0 * t]
+    Y = np.zeros((n, 2))
+    X[10:14, 1] = np.nan  # player 1 segments: 0-9 (10 frames) and 14-19 (6 frames, too short)
+    vx, vy, st = LF.sg_velocity(X, Y, [(0, n)], 1, "magnitude")
+    assert np.allclose(vx[:, 0], 3.0)
+    assert np.allclose(vx[:10, 1], 3.0) and np.isnan(vx[10:, 1]).all()
+    assert st["short_segments"] == 1
+
+
+def test_speed_cap_magnitude_vs_component():
+    vx, vy = np.array([12.0, 9.0]), np.array([9.0, 0.0])
+    a, b, c = LF.cap_speed(vx, vy, "magnitude")
+    assert np.hypot(a[0], b[0]) == pytest.approx(12.0) and a[1] == 9.0 and c == 1
+    a, b, _ = LF.cap_speed(vx, vy, "component")
+    assert a[0] == 12.0 and b[0] == 9.0
+
+
+# --- sequences and windows ------------------------------------------------------
+def _seq(own, runs, mode="merge_next"):
+    return LF.possession_sequences(np.array(own), runs, mode)
+
+
+def test_flicker_merged_into_previous():
+    own = [0] * 10 + [1] * 3 + [0] * 10 + [1] * 8
+    sid, team, start, n = _seq(own, [(0, len(own))])
+    assert n == 2
+    assert (sid[:23] == 0).all() and (team[:23] == 0).all() and (sid[23:] == 1).all()
+    assert start[22] == 0 and start[23] == 23
+
+
+def test_flicker_without_previous_merge_next_and_drop():
+    own = [1] * 2 + [0] * 2 + [1] * 10
+    sid, team, start, n = _seq(own, [(0, len(own))], "merge_next")
+    # 2 (team 1) + 2 (team 0) = 4 < 5 -> waits; joins the long team-1 block
+    assert n == 1 and (sid == 0).all() and (team == 1).all() and (start == 0).all()
+    sid, team, start, n = _seq(own, [(0, len(own))], "drop")
+    assert n == 1 and (sid[:4] == -1).all() and (sid[4:] == 0).all() and start[4] == 4
+
+
+def test_dead_ball_breaks_sequence():
+    period = np.ones(30, int)
+    fid = np.arange(30)
+    alive = np.ones(30, bool)
+    alive[15] = False
+    runs = LF.contiguous_runs(alive, period, fid)
+    assert runs == [(0, 15), (16, 30)]
+    sid, team, start, n = _seq([0] * 30, runs)
+    assert n == 2 and sid[14] != sid[16] and start[16] == 16 and sid[15] == -1
+
+
+def test_runs_break_on_period_and_frame_gap():
+    runs = LF.contiguous_runs(np.ones(6, bool), np.array([1, 1, 1, 2, 2, 2]), np.array([0, 1, 3, 4, 5, 6]))
+    assert runs == [(0, 2), (2, 3), (3, 6)]
+
+
+def test_window_first_frame():
+    ts = np.arange(0, 3, 0.04)
+    k = LF.window_index(ts)
+    assert k[24] == 0 and k[25] == 1  # 0.96 s -> window 0, 1.00 s -> window 1
+    mask = np.zeros(len(ts), bool)
+    mask[[5, 10, 30, 60, 70]] = True
+    keep = LF.first_per_window(mask, np.ones(len(ts), int), k)
+    assert np.where(keep)[0].tolist() == [5, 30, 60]
+
+
+# --- context variables -----------------------------------------------------------
+def test_depth_and_lateral():
+    d, lat = LF.depth_and_lateral(10.0, 0.0, 30.0, 0.0)
+    assert d == pytest.approx(10) and lat == pytest.approx(0)
+    d, lat = LF.depth_and_lateral(0.0, 5.0, 30.0, 30.0)
+    assert d == pytest.approx(5 / np.sqrt(2)) and lat == pytest.approx(5 / np.sqrt(2))
+    _, lat = LF.depth_and_lateral(0.0, -5.0, 30.0, 0.0)
+    assert lat == pytest.approx(-5)
+
+
+def test_offside_line_and_near_line_definitions():
+    def_all = np.array([3.0, 20.0, 22.0, 25.0])  # GK + 3 field
+    def_field = def_all[1:]
+    assert LF.offside_line_42(def_all, 60.0) == 20.0
+    assert LF.offside_line_42(def_all, 15.0) == 15.0
+    # GK ahead of the last field player: line retreats to that player
+    assert LF.offside_line_42(np.array([24.0, 20.0, 22.0]), 60.0) == 22.0
+    att = np.array([19.9, 19.7, 21.0, 24.9, 26.0, 40.0])
+    # L = 20, band x <= 25; plan42 line 20 -> onside x >= 19.8
+    assert LF.near_line_attackers(att, -1, def_all, def_field, 60.0, "plan42_excl_carrier") == 3
+    assert LF.near_line_attackers(att, 2, def_all, def_field, 60.0, "plan42_excl_carrier") == 2
+    assert LF.near_line_attackers(att, 2, def_all, def_field, 60.0, "L_incl_carrier") == 2  # 21.0, 24.9
+
+
+# --- switches -----------------------------------------------------------------------
+@pytest.mark.parametrize("name", [f.name for f in dataclasses.fields(LF.FrameOptions)
+                                  if f.name != "fix_misassigned_period"])
+def test_none_switch_raises(name):
+    md = _synthetic_match()
+    opts = dataclasses.replace(DECIDED, **{name: None})
+    with pytest.raises(NotImplementedError):
+        LF.build_frames(md, opts)
+
+
+def test_fix_period_switch_required_for_red_card_rule():
+    with pytest.raises(NotImplementedError):
+        LF.build_frames(_synthetic_match(), dataclasses.replace(DECIDED, fix_misassigned_period=None))
+
+
+def test_invalid_switch_value():
+    with pytest.raises(ValueError):
+        LF.require(dataclasses.replace(DECIDED, sg_polyorder=True), "sg_polyorder")
+
+
+def test_default_options_all_none():
+    assert all(getattr(LF.FrameOptions(), f.name) is None for f in dataclasses.fields(LF.FrameOptions))
+
+
+# --- end to end on a synthetic match ------------------------------------------------
+def _synthetic_match(n=200, red_at=None):
+    """Team 0 (players 0-10, GK 0) defends +x in period 1; team 1 (11-21, GK 11) attacks.
+    Team 1 owns the ball throughout; ball carried by player 15 at x ~ 50."""
+    P = 22
+    t = np.arange(n) * 0.04
+    X = np.zeros((n, P))
+    Y = np.zeros((n, P))
+    X[:, 0] = 95.0  # team 0 GK near +x goal
+    X[:, 1:11] = 70.0 + np.arange(10)[None, :]
+    Y[:, 1:11] = np.linspace(-20, 20, 10)[None, :]
+    X[:, 11] = 8.0
+    X[:, 12:22] = 50.0 + np.arange(10)[None, :] * 2
+    Y[:, 12:22] = np.linspace(-25, 25, 10)[None, :]
+    X[:, 15] = 50.0 + 1.0 * t  # carrier moves at 1 m/s
+    Y[:, 15] = 0.0
+    BX, BY = X[:, 15] + 0.5, np.zeros(n)
+    team = np.r_[np.zeros(11), np.ones(11)].astype(int)
+    pos = ["Goalkeeper"] + ["Defender"] * 10 + ["Goalkeeper"] + ["Striker"] * 10
+    ev = pd.DataFrame(dict(type=["PASS"], period=[1], ts=[0.0], team=[1], card=[None]))
+    if red_at is not None:
+        X[t >= red_at, 21] = np.nan
+        ev = pd.DataFrame(dict(type=["CARD"], period=[1], ts=[red_at], team=[1], card=["RED"]))
+    return LF.MatchData(
+        mid="SYN", X=X, Y=Y, BX=BX, BY=BY, period=np.ones(n, int), ts=t, frame_id=np.arange(n),
+        alive=np.ones(n, bool), own=np.ones(n, int), team_of=team,
+        pids=np.array([f"p{i}" for i in range(P)]), positions=pos, starting=np.ones(P, bool),
+        events=ev, ev_periods=[(1, 0.0, 3000.0), (2, 3600.0, 6600.0)],
+    )
+
+
+def test_build_frames_end_to_end():
+    frames, arrays, rep = LF.build_frames(_synthetic_match(), DECIDED)
+    # 200 frames = 8 s; warm-up 2 s -> windows 2..7 -> 6 frames, first frame of each window
+    assert len(frames) == 6 and frames["window_k"].tolist() == [2, 3, 4, 5, 6, 7]
+    assert frames["frame_id"].tolist() == [50, 75, 100, 125, 150, 175]
+    r = frames.iloc[0]
+    # rotation: team 0 GK at 95 -> 10; carrier at ~52 -> ~53; ball |B| ~ 52.5
+    assert r.gk_x == pytest.approx(10.0) and r.carrier_pid == "p15"
+    assert r.ball_x == pytest.approx(105 - 52.5) and r.B == pytest.approx(52.5)
+    assert r.L == pytest.approx(105 - 79.0) and r.pressure == 0
+    assert r.d_obs == pytest.approx(10.0) and r.lateral == pytest.approx(0.0)
+    assert r.gk_vx == pytest.approx(0.0)
+    assert arrays["att_v"][0, :, 0][arrays["att_pid"][0] == "p15"][0] == pytest.approx(-1.0)
+    assert arrays["def_pid"][0][0] == "p0" and arrays["def_xy"].shape == (6, 11, 2)
+    f = rep["funnel"]
+    assert f["seq_warmup_lt2s"] == 50 and f["selected"] == 6 and f["player_count_mismatch"] == 0
+
+
+def test_build_frames_red_card_rules():
+    md = _synthetic_match(red_at=4.0)
+    _, _, rep = LF.build_frames(md, DECIDED)
+    assert rep["funnel"]["player_count_mismatch"] == 0 and rep["funnel"]["selected"] == 6
+    _, _, rep = LF.build_frames(md, dataclasses.replace(DECIDED, player_count_rule="literal"))
+    assert rep["funnel"]["player_count_mismatch"] == 100 and rep["funnel"]["selected"] == 2
