@@ -29,7 +29,7 @@ from scipy.signal import savgol_filter
 
 from gk_sweeper import config as C
 
-CODE_VERSION = 1
+CODE_VERSION = 2
 CACHE_DIR = C.REPO_ROOT / "data" / "cache" / "gk_sweeper"
 RAW_CACHE_DIR = CACHE_DIR / "raw"
 FRAMES_OUT_DIR = C.DERIVED_DIR / "frames"
@@ -58,10 +58,19 @@ class FrameOptions:
     near_line_def: str | None = None
     # G-12b: move period-2 events with negative timestamps back to period 1.
     fix_misassigned_period: bool | None = None
-    # NEW-1: frames failing the missing-player filter break possession sequences (True)
+    # G-03 / G-53: chained short runs with no previous sequence (merge_next only matters):
+    #   'cumulative' = consecutive short runs whose merged length reaches 5 frames form a sequence;
+    #   'per_run' = each run judged by its own length; all < 5 runs wait for the next >= 5 run.
+    flicker_chain_rule: str | None = None
+    # G-54: "2 s after sequence start": 'ge' (t - t0 >= 2 s) or 'gt' (t - t0 > 2 s); 1e-9 s tolerance.
+    seq_wait_boundary: str | None = None
+    # G-52: ball outside the pitch (X not in [0, 105] or |Y| > 34) at the |B| step:
+    #   'drop' = exclude the frame; 'clip' = clip ball coordinates to the pitch before |B|, 3-4.
+    ball_out_of_pitch: str | None = None
+    # G-50: frames failing the missing-player filter break possession sequences (True)
     #        or sequences are built on alive frames only (False).
     seq_break_on_missing: bool | None = None
-    # NEW-2: attacking/defending team of a frame = its possession sequence's team ('sequence')
+    # G-51: attacking/defending team of a frame = its possession sequence's team ('sequence')
     #        or the frame's raw ball_owning_team ('frame'); differs only on merged flicker frames.
     attacking_team_source: str | None = None
 
@@ -77,6 +86,16 @@ _ALLOWED = {
     "fix_misassigned_period": (True, False),
     "seq_break_on_missing": (True, False),
     "attacking_team_source": ("sequence", "frame"),
+    "flicker_chain_rule": ("cumulative", "per_run"),
+    "seq_wait_boundary": ("ge", "gt"),
+    "ball_out_of_pitch": ("drop", "clip"),
+}
+_PENDING_ID = {
+    "player_count_rule": "G-01", "sg_polyorder": "G-02", "speed_clip": "G-02",
+    "flicker_no_prev": "G-03", "window_anchor": "G-04", "carrier_pool": "G-05",
+    "near_line_def": "G-06", "fix_misassigned_period": "G-12b", "seq_break_on_missing": "G-50",
+    "attacking_team_source": "G-51", "ball_out_of_pitch": "G-52", "flicker_chain_rule": "G-53",
+    "seq_wait_boundary": "G-54",
 }
 
 
@@ -85,7 +104,7 @@ def require(opts: FrameOptions, name: str):
     val = getattr(opts, name)
     if val is None:
         raise NotImplementedError(
-            f"FrameOptions.{name} is undecided (pending user decision); see questions R1/R2.")
+            f"{_PENDING_ID[name]} pending: FrameOptions.{name} is undecided (user decision needed).")
     if val not in _ALLOWED[name] or (isinstance(val, bool) != isinstance(_ALLOWED[name][0], bool)):
         raise ValueError(f"FrameOptions.{name}={val!r} not in {_ALLOWED[name]}")
     return val
@@ -372,13 +391,46 @@ def nearest_frame(trk_period, trk_ts, period, ts) -> np.ndarray:
     return out
 
 
-def rotate_events(events: pd.DataFrame, md: MatchData, flip: dict) -> pd.DataFrame:
+EVENT_MISSING_OWNER = ("drop", "opponent_of_event_team")  # G-55
+
+
+def rotate_events(events: pd.DataFrame, md: MatchData, flip: dict, *,
+                  missing_owner: str | None = None, sync_offsets: dict | None = None,
+                  fix_misassigned_period: bool | None = None) -> pd.DataFrame:
     """Rotate event coordinates with the rotation of the team NOT owning the ball in the
-    nearest tracking frame (plan 3-2-3). Events where that frame has no owner get NaN."""
-    ev = events.copy()
-    k = nearest_frame(md.period, md.ts, ev["period"].to_numpy(), ev["ts"].to_numpy())
+    nearest tracking frame (plan 3-2-3). Not used by the S02 pipeline (needed from S05/S08).
+
+    G-55 switches (None -> NotImplementedError):
+      fix_misassigned_period: apply the G-12b period fix before matching (bool).
+      sync_offsets: {(match_id, period): offset_s}; the event at ts is matched to the tracking
+        frame nearest ts + offset_s (G-12 sync, same sign as the 5-2 search). Every
+        (match, period) present in the events must have an entry.
+      missing_owner: matched frame has no ball_owning_team -> 'drop' (NaN coordinates) or
+        'opponent_of_event_team' (defending team = 1 - event team; NaN if no event team)."""
+    if fix_misassigned_period is None:
+        raise NotImplementedError("G-12b pending: rotate_events(fix_misassigned_period=...)")
+    if sync_offsets is None:
+        raise NotImplementedError("G-55 pending: rotate_events(sync_offsets=...) (G-12 offset table)")
+    if missing_owner is None:
+        raise NotImplementedError("G-55 pending: rotate_events(missing_owner=...)")
+    if missing_owner not in EVENT_MISSING_OWNER:
+        raise ValueError(missing_owner)
+    ev = fix_event_periods(events, md.ev_periods, bool(fix_misassigned_period))
+    per = ev["period"].to_numpy()
+    off = np.zeros(len(ev))
+    for p in np.unique(per):
+        key = (md.mid, int(p))
+        if key not in sync_offsets:
+            raise KeyError(f"sync_offsets has no entry for {key}")
+        off[per == p] = float(sync_offsets[key])
+    ev["sync_offset"] = off
+    k = nearest_frame(md.period, md.ts, per, ev["ts"].to_numpy() + off)
     own = np.where(k >= 0, md.own[np.maximum(k, 0)], -1)
     def_team = np.where(own >= 0, 1 - own, -1)
+    ev["owner_missing"] = own < 0
+    if missing_owner == "opponent_of_event_team":
+        et = ev["team"].to_numpy() if "team" in ev else np.full(len(ev), -1)
+        def_team = np.where((own < 0) & (et >= 0), 1 - et, def_team)
     f = frame_flip(def_team, ev["period"].to_numpy(), flip)
     ev["trk_index"] = k
     ev["def_team"] = def_team
@@ -455,14 +507,22 @@ def cap_speed(vx, vy, clip: str):
 # ---------------------------------------------------------------------------
 # 3-3-2. Possession sequences
 # ---------------------------------------------------------------------------
-def possession_sequences(own, runs, flicker_no_prev: str, start_id: int = 0):
+def possession_sequences(own, runs, flicker_no_prev: str, chain_rule: str = "cumulative",
+                         start_id: int = 0):
     """Split runs into possession sequences (plan 3-3-2).
 
     Within each run (dead ball / run boundary always ends a sequence), maximal constant-owner
     blocks shorter than 5 frames are flicker and are merged into the previous sequence. With
-    no previous sequence: 'merge_next' prepends them to the next block (judged again in order:
-    if the merged block is still < 5 frames it waits for the following block); 'drop' leaves
-    them unassigned. Returns seq_id (-1 unassigned), seq_team (-1), seq_start index arrays."""
+    no previous sequence (G-03): 'merge_next' prepends them to a following block, 'drop' leaves
+    them unassigned. G-53 chain_rule (merge_next only): 'cumulative' judges the merged block
+    (pending + current) against 5 frames; 'per_run' judges each block by its own length, so
+    pending short blocks wait for the first block that alone has >= 5 frames.
+    A sequence whose owning team is missing (< 0) raises ValueError (no rule in the plan).
+    Returns seq_id (-1 unassigned), seq_team (-1), seq_start index arrays, next id."""
+    if flicker_no_prev not in ("merge_next", "drop"):
+        raise ValueError(flicker_no_prev)
+    if chain_rule not in ("cumulative", "per_run"):
+        raise ValueError(chain_rule)
     own = np.asarray(own)
     n = len(own)
     seq_id = np.full(n, -1, np.int64)
@@ -479,25 +539,46 @@ def possession_sequences(own, runs, flicker_no_prev: str, start_id: int = 0):
             if cur is not None and (team == cur[1] or (b - a) < C.FLICKER_MAX_FRAMES):
                 seq_id[a0:b0], seq_team[a0:b0], seq_start[a0:b0] = cur[0], cur[1], cur[2]
                 continue
-            if cur is not None:
-                cur = (sid, team, a0)
-                sid += 1
-            else:
+            if cur is None:
                 blk_start = a0 if pending is None else pending
-                if (b0 - blk_start) < C.FLICKER_MAX_FRAMES:
+                judged = (b0 - blk_start) if chain_rule == "cumulative" else (b0 - a0)
+                if judged < C.FLICKER_MAX_FRAMES:
                     if flicker_no_prev == "merge_next":
                         pending = blk_start
-                    elif flicker_no_prev != "drop":
-                        raise ValueError(flicker_no_prev)
                     continue
                 if flicker_no_prev == "drop":
                     blk_start = a0
-                cur = (sid, team, blk_start)
-                sid += 1
-                a0 = blk_start
                 pending = None
+            else:
+                blk_start = a0
+            if team < 0:  # a sequence with no owning team would be formed here
+                raise ValueError(f"possession sequence with missing owner would start at index {blk_start}")
+            cur = (sid, team, blk_start)
+            sid += 1
+            a0 = blk_start
             seq_id[a0:b0], seq_team[a0:b0], seq_start[a0:b0] = cur
     return seq_id, seq_team, seq_start, sid
+
+
+def sequence_wait_ok(elapsed, rule: str) -> np.ndarray:
+    """G-54: frame counts if elapsed time since sequence start is >= 2 s ('ge') or > 2 s ('gt')."""
+    elapsed = np.asarray(elapsed, dtype=np.float64)
+    if rule == "ge":
+        return elapsed >= C.SEQUENCE_WARMUP_S - 1e-9
+    if rule == "gt":
+        return elapsed > C.SEQUENCE_WARMUP_S + 1e-9
+    raise ValueError(rule)
+
+
+def ball_in_pitch(bx, by) -> np.ndarray:
+    """Rotated ball inside the 105 x 68 pitch (boundary counts as inside). NaN -> False."""
+    bx, by = np.asarray(bx, dtype=np.float64), np.asarray(by, dtype=np.float64)
+    return (bx >= 0) & (bx <= C.PITCH_LENGTH) & (np.abs(by) <= C.PITCH_WIDTH / 2)
+
+
+def clip_to_pitch(bx, by):
+    return (np.clip(bx, 0.0, C.PITCH_LENGTH),
+            np.clip(by, -C.PITCH_WIDTH / 2, C.PITCH_WIDTH / 2))
 
 
 def window_index(ts, fps: float = C.IDSSE_FPS) -> np.ndarray:
@@ -573,6 +654,9 @@ def build_frames(md: MatchData, opts: FrameOptions):
     nl_rule = require(opts, "near_line_def")
     seq_break = require(opts, "seq_break_on_missing")
     team_src = require(opts, "attacking_team_source")
+    chain = require(opts, "flicker_chain_rule")
+    wait_rule = require(opts, "seq_wait_boundary")
+    ball_out = require(opts, "ball_out_of_pitch")
 
     n = len(md.ts)
     rep = dict(mid=md.mid, options=_opts_dict(opts), code_version=CODE_VERSION)
@@ -608,11 +692,11 @@ def build_frames(md: MatchData, opts: FrameOptions):
     rep["velocity"] = vstats
 
     seq_runs = contiguous_runs(pass1 if seq_break else md.alive, md.period, md.frame_id)
-    seq_id, seq_team, seq_start, n_seq = possession_sequences(md.own, seq_runs, flick)
+    seq_id, seq_team, seq_start, n_seq = possession_sequences(md.own, seq_runs, flick, chain)
     rep["n_sequences_total"] = int(n_seq)
     warm = np.zeros(n, bool)
     a = seq_id >= 0
-    warm[a] = (md.ts[a] - md.ts[seq_start[a]]) >= C.SEQUENCE_WARMUP_S - 1e-9
+    warm[a] = sequence_wait_ok(md.ts[a] - md.ts[seq_start[a]], wait_rule)
 
     att =seq_team.copy() if team_src == "sequence" else np.where(seq_id >= 0, md.own, -1)
     dfn = np.where(att >= 0, 1 - att, -1)
@@ -635,6 +719,10 @@ def build_frames(md: MatchData, opts: FrameOptions):
         carrier = dist.argmin(1)
         carrier_ok = near_att & is_att[np.arange(n), carrier]
     ball_ok = ~np.isnan(BXr)
+    # G-52: ball outside the pitch, applied at the |B| step (carrier test uses the observed ball)
+    in_pitch = ball_in_pitch(BXr, BYr)
+    if ball_out == "clip":
+        BXr, BYr = clip_to_pitch(BXr, BYr)
     bdist = np.hypot(BXr, BYr)
     far = np.nan_to_num(bdist, nan=-1.0) >= C.MIN_BALL_GOAL_DIST
 
@@ -643,7 +731,8 @@ def build_frames(md: MatchData, opts: FrameOptions):
     s_warm = s_seq & warm
     s_car = s_warm & near_att
     s_car2 = s_car & carrier_ok
-    s_far = s_car2 & far
+    s_pitch = s_car2 & (in_pitch | (ball_out == "clip"))
+    s_far = s_pitch & far
     sel = first_per_window(s_far, md.period, k)
 
     rep["funnel"] = dict(
@@ -656,7 +745,9 @@ def build_frames(md: MatchData, opts: FrameOptions):
         no_attacker_within_2m=int((s_warm & ~near_att).sum()),
         of_which_ball_missing=int((s_warm & ~ball_ok).sum()),
         carrier_is_defender=int((s_car & ~carrier_ok).sum()),
-        ball_goal_lt30=int((s_car2 & ~far).sum()),
+        ball_out_of_pitch_dropped=int((s_car2 & ~s_pitch).sum()),
+        ball_out_of_pitch_clipped=int((s_car2 & ~in_pitch & ball_ok).sum()) if ball_out == "clip" else 0,
+        ball_goal_lt30=int((s_pitch & ~far).sum()),
         not_first_in_window=int((s_far & ~sel).sum()),
         selected=int(sel.sum()),
     )
@@ -707,6 +798,7 @@ def build_frames(md: MatchData, opts: FrameOptions):
     arrays = {k_: (np.array(v, dtype=np.float64) if not k_.endswith("pid") else np.array(v, dtype=str))
               for k_, v in arrs.items()}
     arrays["frame_uid"] = frames["frame_uid"].to_numpy(dtype=str) if len(frames) else np.array([], str)
+    rep["ball_clipped_selected"] = int((sel & ~in_pitch).sum()) if ball_out == "clip" else 0
     rep["n_sequences_selected"] = int(frames["seq_id"].nunique()) if len(frames) else 0
     rep["velocity_nan_selected_gk"] = int(frames["gk_vx"].isna().sum()) if len(frames) else 0
     return frames, arrays, rep

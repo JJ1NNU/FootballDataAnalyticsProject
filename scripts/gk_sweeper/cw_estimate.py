@@ -1,0 +1,435 @@
+"""Maximum-likelihood estimation of the return-failure parameters c and s_w (plan 4-4, S04).
+
+Shot-moment likelihood on the intermediate sample M (plan 4-4): for every M shot
+    r = shot location, g = actual GK location, |r - B| = 0, tau = 0,
+    t_need  = dist(g, A(r)) / 5            (geometry.dist_to_A, same code as obso.py)
+    t_avail = |r - G| / v_shot             (obso.t_available with B = r, tau = 0)
+    w       = obso.return_failure_prob(t_need, t_avail, c, s_w)
+    P(goal) = (1 - w) xG_set(r) + w xG_empty(r)      (no p_shot)
+xG_set / xG_empty are fixed (fitted in models_sb). M is split by ``match_id`` parity:
+even = estimation, odd = 5-4 validation (never read here).
+
+Choices the plan leaves open are switches in ``CWOptions``; every switch defaults to
+None and a code path that needs a None switch raises NotImplementedError.
+
+    switch                  question  values
+    optimizer               G-15      'grid_then_lbfgsb'
+    boundary_rule_detail    G-14      'r2_recommended'
+    bootstrap               G-13      'r2_recommended'
+    radius_variant_refit_xg G-30(3)   True | False   (only needed when radius != 6)
+
+Plan-body rules implemented without a switch (plan 4-4):
+  * c estimate on a bound  -> main setting c = -0.7 and the s_w MLE at that c;
+    the boundary estimate is kept as a sensitivity variant.
+  * |rho(c, s_w)| > 0.9    -> c sensitivity = bootstrap 95% interval ends of c
+    (instead of +-0.3 s).
+Convergence failure has no remedy in the plan -> RuntimeError.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import minimize
+
+from . import config as cfg
+from .geometry import dist_to_A
+from .models_sb import (
+    MODELS_DIR,
+    SBComponents,
+    fit_xg_components,
+    predict_xg_empty,
+    predict_xg_set,
+    sample_counts,
+    split_samples,
+)
+from .obso import return_failure_prob, t_available
+
+GRID_STEP = 0.01  # G-15 (R2): 0.01 s grid on both c and s_w
+BOUNDARY_TOL = 1e-3  # G-14 (1) (R2): within 1e-3 s of a bound = "touching"
+BOOT_CI = (2.5, 97.5)  # G-13 (R2): percentile 95% interval
+PROB_GUARD = 1e-15  # numerical guard for log(p) only (p is a mix of xG values in (0, 1))
+
+_ALLOWED = {
+    "optimizer": ("grid_then_lbfgsb",),
+    "boundary_rule_detail": ("r2_recommended",),
+    "bootstrap": ("r2_recommended",),
+    "radius_variant_refit_xg": (True, False),
+}
+
+
+@dataclass(frozen=True)
+class CWOptions:
+    """Undecided choices (see module docstring). None = not decided yet."""
+
+    optimizer: str | None = None  # G-15
+    boundary_rule_detail: str | None = None  # G-14 (1)-(4)
+    bootstrap: str | None = None  # G-13
+    radius_variant_refit_xg: bool | None = None  # G-30 (3)
+
+    def require(self, name: str):
+        value = getattr(self, name)
+        if value is None:
+            raise NotImplementedError(
+                f"CWOptions.{name} is undecided (None); a user decision is required."
+            )
+        if value not in _ALLOWED[name]:
+            raise NotImplementedError(f"CWOptions.{name}={value!r} is not implemented.")
+        return value
+
+
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
+@dataclass
+class CWData:
+    """Even-match M shots with everything the likelihood needs (sorted by match_id)."""
+
+    match_id: np.ndarray
+    goal: np.ndarray
+    t_need: np.ndarray
+    t_avail: np.ndarray
+    xg_set: np.ndarray
+    xg_empty: np.ndarray
+    info: dict = field(default_factory=dict)
+
+    @property
+    def n(self) -> int:
+        return int(self.goal.size)
+
+    def match_index(self):
+        """(unique match ids, per-shot index into them, start offset of each match)."""
+        ids, idx = np.unique(self.match_id, return_inverse=True)
+        starts = np.searchsorted(self.match_id, ids)
+        return ids, idx, starts
+
+
+def split_even_odd(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Match-level parity split of M (plan 4-4): even = estimation, odd = 5-4."""
+    even = (df["match_id"].astype(np.int64) % 2) == 0
+    return df.loc[even], df.loc[~even]
+
+
+def check_sample_sizes(shots_split: pd.DataFrame) -> dict:
+    """Plan sizes at the 6 m definition; any mismatch stops the run."""
+    got = sample_counts(shots_split)
+    want = {
+        "common": cfg.XG_COMMON_N, "set": cfg.XG_SET_N, "set_goals": cfg.XG_SET_GOALS,
+        "empty": cfg.XG_EMPTY_N, "empty_goals": cfg.XG_EMPTY_GOALS,
+        "mid": cfg.M_N, "mid_goals": cfg.M_GOALS,
+    }
+    bad = {k: (got[k], v) for k, v in want.items() if got[k] != v}
+    if bad:
+        raise RuntimeError(f"sample sizes differ from the plan (got, plan): {bad}")
+    return got
+
+
+def shot_moment_inputs(m_df: pd.DataFrame, comp: SBComponents, radius: float,
+                       gk_speed: float = cfg.GK_SPEED, v_shot: float = cfg.V_SHOT) -> dict:
+    """t_need, t_avail, xG_set, xG_empty at the shot moment (|r - B| = 0, tau = 0)."""
+    rx = m_df["X"].to_numpy(dtype=np.float64)
+    ry = m_df["Y"].to_numpy(dtype=np.float64)
+    r = np.column_stack([rx, ry])
+    g = m_df[["GX", "GY"]].to_numpy(dtype=np.float64)
+    t_need = dist_to_A(g, r, radius=radius) / gk_speed
+    t_avail = t_available(r, (rx, ry), cfg.TAU_CARRIER, v_shot=v_shot)
+    return {
+        "t_need": t_need,
+        "t_avail": t_avail,
+        "xg_set": predict_xg_set(comp, rx, ry),
+        "xg_empty": predict_xg_empty(comp, rx, ry),
+    }
+
+
+def build_cw_data(shots_common: pd.DataFrame, comp: SBComponents, opts: CWOptions,
+                  radius: float = cfg.A_RADIUS, gk_speed: float = cfg.GK_SPEED,
+                  v_shot: float = cfg.V_SHOT) -> tuple[CWData, SBComponents]:
+    """Build the even-match estimation data from common-filtered shots.
+
+    radius != 6 (5-6 variant {4, 8}) needs G-30 (3): refit xG_set and M with the same
+    radius (True) or keep the 6 m xG_set / M and change only A(r) (False).
+    Returns (data, components actually used).
+    """
+    if radius == cfg.A_RADIUS:
+        split = split_samples(shots_common)
+        counts = check_sample_sizes(split)
+    else:
+        refit = opts.require("radius_variant_refit_xg")
+        if refit:
+            split = split_samples(shots_common, set_radius=radius)
+            comp = fit_xg_components(comp.options, split)
+        else:
+            split = split_samples(shots_common)
+            check_sample_sizes(split)
+        counts = sample_counts(split)
+    m_df = split.loc[split["is_mid"]]
+    even, odd = split_even_odd(m_df)
+    even = even.sort_values("match_id", kind="stable")
+    inp = shot_moment_inputs(even, comp, radius, gk_speed, v_shot)
+    data = CWData(
+        match_id=even["match_id"].to_numpy(dtype=np.int64),
+        goal=even["goal"].to_numpy(dtype=np.float64),
+        info={
+            "radius": float(radius), "gk_speed": float(gk_speed), "v_shot": float(v_shot),
+            "counts": counts, "n_even": int(len(even)), "goals_even": int(even["goal"].sum()),
+            "n_matches_even": int(even["match_id"].nunique()), "n_odd_unused": int(len(odd)),
+            "t_need_zero_share": float(np.mean(inp["t_need"] == 0.0)),
+        },
+        **inp,
+    )
+    return data, comp
+
+
+# ---------------------------------------------------------------------------
+# Likelihood
+# ---------------------------------------------------------------------------
+def shot_loglik(data: CWData, c, s_w):
+    """Per-shot Bernoulli log-likelihood; c, s_w broadcast against the shot axis."""
+    w = return_failure_prob(data.t_need, data.t_avail, c, s_w)
+    p = (1.0 - w) * data.xg_set + w * data.xg_empty
+    p = np.clip(p, PROB_GUARD, 1.0 - PROB_GUARD)
+    y = data.goal
+    return y * np.log(p) + (1.0 - y) * np.log1p(-p)
+
+
+def loglik(data: CWData, c: float, s_w: float, weights=None) -> float:
+    ll = shot_loglik(data, c, s_w)
+    return float(ll.sum() if weights is None else np.dot(weights, ll))
+
+
+def loglik_w0(data: CWData, weights=None) -> float:
+    """Reference log-likelihood with w = 0 (xG_set only)."""
+    p = np.clip(data.xg_set, PROB_GUARD, 1.0 - PROB_GUARD)
+    ll = data.goal * np.log(p) + (1.0 - data.goal) * np.log1p(-p)
+    return float(ll.sum() if weights is None else np.dot(weights, ll))
+
+
+def param_grids(step: float = GRID_STEP):
+    c = np.round(np.arange(cfg.C_BOUNDS[0], cfg.C_BOUNDS[1] + step / 2, step), 10)
+    s = np.round(np.arange(cfg.SW_BOUNDS[0], cfg.SW_BOUNDS[1] + step / 2, step), 10)
+    return c, s
+
+
+def grid_match_loglik(data: CWData, c_grid: np.ndarray, s_grid: np.ndarray) -> np.ndarray:
+    """Per-match summed log-likelihood on the (s_w, c) grid, shape (n_s, n_c, n_match).
+
+    Summing per match lets a match-level bootstrap replicate be one mat-vec product.
+    """
+    _, _, starts = data.match_index()
+    out = np.empty((s_grid.size, c_grid.size, starts.size), dtype=np.float64)
+    for j, s in enumerate(s_grid):
+        ll = shot_loglik(data, c_grid[:, None], s)  # (n_c, n)
+        out[j] = np.add.reduceat(ll, starts, axis=1)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Optimisation (G-15)
+# ---------------------------------------------------------------------------
+def _lbfgsb(fun, x0, bounds, what: str):
+    res = minimize(fun, np.asarray(x0, dtype=np.float64), method="L-BFGS-B", bounds=bounds)
+    if not res.success:
+        raise RuntimeError(f"L-BFGS-B did not converge for {what}: {res.message} "
+                           "(plan has no remedy: stop).")
+    return res
+
+
+def refine_joint(data: CWData, c0: float, s0: float, weights=None) -> tuple[float, float, float]:
+    """L-BFGS-B from a grid start inside the plan bounds; returns (c, s_w, loglik)."""
+    res = _lbfgsb(lambda x: -loglik(data, x[0], x[1], weights), [c0, s0],
+                  [cfg.C_BOUNDS, cfg.SW_BOUNDS], "(c, s_w)")
+    return float(res.x[0]), float(res.x[1]), float(-res.fun)
+
+
+def refine_sw(data: CWData, c: float, s0: float, weights=None) -> tuple[float, float]:
+    res = _lbfgsb(lambda x: -loglik(data, c, x[0], weights), [s0], [cfg.SW_BOUNDS],
+                  f"s_w at c={c}")
+    return float(res.x[0]), float(-res.fun)
+
+
+class _Grid:
+    """Cached per-match grid log-likelihood for one dataset."""
+
+    def __init__(self, data: CWData, step: float = GRID_STEP):
+        self.c, self.s = param_grids(step)
+        self.per_match = grid_match_loglik(data, self.c, self.s)
+        self.n_match = self.per_match.shape[2]
+
+    def surface(self, match_counts=None) -> np.ndarray:
+        """Total log-likelihood, shape (n_s, n_c)."""
+        if match_counts is None:
+            return self.per_match.sum(axis=2)
+        return self.per_match @ np.asarray(match_counts, dtype=np.float64)
+
+    def c_index(self, c: float) -> int:
+        k = int(np.argmin(np.abs(self.c - c)))
+        if abs(self.c[k] - c) > 1e-9:
+            raise ValueError(f"c={c} is not on the {GRID_STEP} s grid")
+        return k
+
+
+def fit_joint(data: CWData, opts: CWOptions, grid: _Grid | None = None,
+              match_counts=None) -> dict:
+    """Joint MLE of (c, s_w): 0.01 s global grid, then L-BFGS-B (G-15)."""
+    opts.require("optimizer")
+    grid = grid or _Grid(data)
+    L = grid.surface(match_counts)
+    j, i = np.unravel_index(int(np.argmax(L)), L.shape)
+    weights = None
+    if match_counts is not None:
+        _, idx, _ = data.match_index()
+        weights = np.asarray(match_counts, dtype=np.float64)[idx]
+    c, s, ll = refine_joint(data, grid.c[i], grid.s[j], weights)
+    return {"c": c, "s_w": s, "loglik": ll,
+            "grid_c": float(grid.c[i]), "grid_s_w": float(grid.s[j]), "grid_loglik": float(L[j, i])}
+
+
+def fit_sw_at_c(data: CWData, c: float, opts: CWOptions, grid: _Grid | None = None,
+                match_counts=None) -> dict:
+    """Profile MLE of s_w at fixed c (grid column, then L-BFGS-B), used for c = -0.7."""
+    opts.require("optimizer")
+    grid = grid or _Grid(data)
+    col = grid.surface(match_counts)[:, grid.c_index(c)]
+    j = int(np.argmax(col))
+    weights = None
+    if match_counts is not None:
+        _, idx, _ = data.match_index()
+        weights = np.asarray(match_counts, dtype=np.float64)[idx]
+    s, ll = refine_sw(data, c, grid.s[j], weights)
+    return {"c": float(c), "s_w": s, "loglik": ll, "grid_s_w": float(grid.s[j])}
+
+
+# ---------------------------------------------------------------------------
+# Boundary rules (plan 4-4 body + G-14)
+# ---------------------------------------------------------------------------
+def boundary_side(value: float, bounds: tuple[float, float], opts: CWOptions) -> str | None:
+    """'lower' / 'upper' if within the G-14 (1) tolerance of a bound, else None."""
+    opts.require("boundary_rule_detail")
+    if value - bounds[0] <= BOUNDARY_TOL:
+        return "lower"
+    if bounds[1] - value <= BOUNDARY_TOL:
+        return "upper"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Bootstrap (G-13)
+# ---------------------------------------------------------------------------
+def bootstrap(data: CWData, opts: CWOptions, grid: _Grid | None = None,
+              n_boot: int | None = None, seed: int = cfg.SEED) -> dict:
+    """Match-level resampling of the even M matches, xG fixed, percentile 95% CI.
+
+    Each replicate re-runs the joint fit (and the s_w profile at c = -0.7). ``n_boot``
+    overrides the 1,000 replicates for diagnostics only.
+    """
+    opts.require("bootstrap")
+    opts.require("optimizer")
+    grid = grid or _Grid(data)
+    n = cfg.BOOTSTRAP_N if n_boot is None else int(n_boot)
+    rng = np.random.default_rng(seed)
+    cs, ss, sf = np.empty(n), np.empty(n), np.empty(n)
+    for b in range(n):
+        draw = rng.integers(0, grid.n_match, size=grid.n_match)
+        counts = np.bincount(draw, minlength=grid.n_match)
+        fj = fit_joint(data, opts, grid, counts)
+        cs[b], ss[b] = fj["c"], fj["s_w"]
+        sf[b] = fit_sw_at_c(data, cfg.C_FALLBACK, opts, grid, counts)["s_w"]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rho = float(np.corrcoef(cs, ss)[0, 1]) if np.std(cs) > 0 and np.std(ss) > 0 else float("nan")
+    return {
+        "n_boot": n, "seed": seed,
+        "c_ci": tuple(float(v) for v in np.percentile(cs, BOOT_CI)),
+        "s_w_ci": tuple(float(v) for v in np.percentile(ss, BOOT_CI)),
+        "s_w_at_c_fallback_ci": tuple(float(v) for v in np.percentile(sf, BOOT_CI)),
+        "rho": rho,
+        "c_lower_bound_share": float(np.mean(cs - cfg.C_BOUNDS[0] <= BOUNDARY_TOL)),
+        "samples": {"c": cs, "s_w": ss, "s_w_at_c_fallback": sf},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Full estimation
+# ---------------------------------------------------------------------------
+@dataclass
+class CWResult:
+    options: CWOptions
+    data_info: dict
+    estimate: dict  # joint MLE (c, s_w, loglik, grid start)
+    loglik_w0: float
+    c_boundary: str | None  # 'lower' | 'upper' | None
+    s_w_boundary: str | None
+    main_rule: str  # 'estimate' | 'c_fallback'
+    c_main: float
+    s_w_main: float
+    loglik_main: float
+    boundary_variant: dict | None  # G-14 (4): boundary estimate as a sensitivity variant
+    bootstrap: dict
+    c_sensitivity: tuple[float, float]
+    c_sensitivity_rule: str  # 'pm0.3' | 'bootstrap_ci' | 'pm0.3_after_fallback'
+    notes: list = field(default_factory=list)
+
+
+def c_sensitivity(c_main: float, c_replaced: bool, rho: float, c_ci, opts: CWOptions):
+    """5-6 c sensitivity range (plan 4-4 + G-14 (3))."""
+    shift = cfg.S56_C_SHIFT
+    if c_replaced:
+        if opts.require("boundary_rule_detail") == "r2_recommended":  # G-14 (3)
+            return (c_main - shift, c_main + shift), "pm0.3_after_fallback"
+    if not np.isfinite(rho):
+        raise RuntimeError("rho(c, s_w) is undefined (constant bootstrap estimates); "
+                           "the plan's |rho| > 0.9 rule cannot be evaluated: stop.")
+    if abs(rho) > cfg.RHO_C_SW_THRESHOLD:
+        return (float(c_ci[0]), float(c_ci[1])), "bootstrap_ci"
+    return (c_main - shift, c_main + shift), "pm0.3"
+
+
+def estimate_cw(data: CWData, opts: CWOptions, n_boot: int | None = None) -> CWResult:
+    """Joint MLE, boundary rules, bootstrap CI / rho and the c sensitivity range."""
+    opts.require("optimizer")
+    opts.require("boundary_rule_detail")
+    opts.require("bootstrap")
+    grid = _Grid(data)
+    est = fit_joint(data, opts, grid)
+    c_side = boundary_side(est["c"], cfg.C_BOUNDS, opts)
+    s_side = boundary_side(est["s_w"], cfg.SW_BOUNDS, opts)
+    notes = []
+    if s_side is not None:  # G-14 (2): report only, keep the estimate
+        notes.append(f"s_w estimate on the {s_side} bound (reported, kept; G-14 (2)).")
+    if c_side is not None:  # plan 4-4: c = -0.7 and the s_w MLE at that c
+        prof = fit_sw_at_c(data, cfg.C_FALLBACK, opts, grid)
+        c_main, s_main, ll_main, rule = cfg.C_FALLBACK, prof["s_w"], prof["loglik"], "c_fallback"
+        variant = {"c": est["c"], "s_w": est["s_w"], "loglik": est["loglik"]}  # G-14 (4)
+        notes.append(f"c estimate on the {c_side} bound -> c = {cfg.C_FALLBACK} (plan 4-4).")
+        if boundary_side(s_main, cfg.SW_BOUNDS, opts) is not None:
+            notes.append("s_w at c = -0.7 is on a bound (reported).")
+    else:
+        c_main, s_main, ll_main, rule = est["c"], est["s_w"], est["loglik"], "estimate"
+        variant = None
+    boot = bootstrap(data, opts, grid, n_boot)
+    sens, sens_rule = c_sensitivity(c_main, c_side is not None, boot["rho"], boot["c_ci"], opts)
+    if np.isfinite(boot["rho"]) and abs(boot["rho"]) > cfg.RHO_C_SW_THRESHOLD:
+        notes.append(f"|rho(c, s_w)| = {abs(boot['rho']):.3f} > 0.9.")
+    return CWResult(
+        options=opts, data_info=data.info, estimate=est, loglik_w0=loglik_w0(data),
+        c_boundary=c_side, s_w_boundary=s_side, main_rule=rule, c_main=float(c_main),
+        s_w_main=float(s_main), loglik_main=float(ll_main), boundary_variant=variant,
+        bootstrap=boot, c_sensitivity=tuple(float(v) for v in sens),
+        c_sensitivity_rule=sens_rule, notes=notes,
+    )
+
+
+def save_cw_result(res: CWResult, out_dir: Path = MODELS_DIR, tag: str = "r6") -> dict:
+    """cw_<tag>.json (parameters, rules, CI) and cw_<tag>_bootstrap.npz (replicates)."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = {"json": out_dir / f"cw_{tag}.json", "bootstrap": out_dir / f"cw_{tag}_bootstrap.npz"}
+    d = asdict(res)
+    samples = d["bootstrap"].pop("samples")
+    with open(paths["json"], "w") as fh:
+        json.dump(d, fh, indent=1, default=float)
+    np.savez(paths["bootstrap"], **samples)
+    return paths

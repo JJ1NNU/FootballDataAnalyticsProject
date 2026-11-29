@@ -13,6 +13,7 @@ DECIDED = LF.FrameOptions(
     flicker_no_prev="merge_next", window_anchor="timestamp", carrier_pool="attacking",
     near_line_def="plan42_excl_carrier", fix_misassigned_period=True,
     seq_break_on_missing=False, attacking_team_source="sequence",
+    flicker_chain_rule="cumulative", seq_wait_boundary="ge", ball_out_of_pitch="drop",
 )
 
 
@@ -60,10 +61,33 @@ def test_rotate_events_follows_non_owner():
     md = _synthetic_match()
     flip = {(0, 1): True, (1, 1): False}
     ev = pd.DataFrame(dict(period=[1, 1], ts=[0.0, 1.0], x_m=[100.0, 100.0], y_m=[10.0, 10.0],
-                           end_x_m=[np.nan, np.nan], end_y_m=[np.nan, np.nan]))
+                           end_x_m=[np.nan, np.nan], end_y_m=[np.nan, np.nan], team=[1, 1]))
     md.own[:] = 1  # team 1 owns -> defending team 0 -> flipped
-    out = LF.rotate_events(ev, md, flip)
+    kw = dict(missing_owner="drop", sync_offsets={("SYN", 1): 0.0}, fix_misassigned_period=True)
+    out = LF.rotate_events(ev, md, flip, **kw)
     assert np.allclose(out["x_rot"], 5.0) and np.allclose(out["y_rot"], -10.0)
+
+
+def test_rotate_events_switches_offset_and_missing_owner():
+    md = _synthetic_match()
+    flip = {(0, 1): True, (1, 1): False}
+    md.own[:] = 1
+    md.own[100:] = -1  # no owner from 4.0 s
+    ev = pd.DataFrame(dict(period=[1, 1], ts=[3.0, 5.0], x_m=[100.0, 100.0], y_m=[10.0, 10.0],
+                           end_x_m=[np.nan] * 2, end_y_m=[np.nan] * 2, team=[1, 1]))
+    base = dict(missing_owner="drop", sync_offsets={("SYN", 1): 0.0}, fix_misassigned_period=True)
+    for k in base:
+        with pytest.raises(NotImplementedError):
+            LF.rotate_events(ev, md, flip, **{**base, k: None})
+    with pytest.raises(KeyError):
+        LF.rotate_events(ev, md, flip, **{**base, "sync_offsets": {("SYN", 2): 0.0}})
+    out = LF.rotate_events(ev, md, flip, **base)
+    assert out["x_rot"].iloc[0] == pytest.approx(5.0) and np.isnan(out["x_rot"].iloc[1])
+    out = LF.rotate_events(ev, md, flip, **{**base, "missing_owner": "opponent_of_event_team"})
+    assert np.allclose(out["x_rot"], 5.0)  # event team 1 -> defending team 0 -> flipped
+    # +1.52 s offset moves the first event (3.0 s) into the ownerless part
+    out = LF.rotate_events(ev, md, flip, **{**base, "sync_offsets": {("SYN", 1): 1.52}})
+    assert out["trk_index"].iloc[0] == 113 and np.isnan(out["x_rot"].iloc[0])
 
 
 # --- goalkeepers, missing filter, dismissals -----------------------------------
@@ -132,8 +156,44 @@ def test_speed_cap_magnitude_vs_component():
 
 
 # --- sequences and windows ------------------------------------------------------
-def _seq(own, runs, mode="merge_next"):
-    return LF.possession_sequences(np.array(own), runs, mode)
+def _seq(own, runs, mode="merge_next", chain="cumulative"):
+    return LF.possession_sequences(np.array(own), runs, mode, chain)
+
+
+def test_flicker_chain_rule_cumulative_vs_per_run():
+    own = [1, 1, 0, 0, 0] + [1] * 10
+    sid, team, start, n = _seq(own, [(0, 15)], chain="cumulative")
+    # 2 + 3 = 5 frames -> a team-0 sequence over frames 0-4, then team 1
+    assert n == 2 and (sid[:5] == 0).all() and (team[:5] == 0).all() and (sid[5:] == 1).all()
+    assert start[5] == 5
+    sid, team, start, n = _seq(own, [(0, 15)], chain="per_run")
+    # 2 and 3 are each < 5 -> both wait for the 10-frame team-1 run
+    assert n == 1 and (sid == 0).all() and (team == 1).all() and (start == 0).all()
+
+
+def test_missing_owner_sequence_raises():
+    with pytest.raises(ValueError):
+        _seq([0] * 6 + [-1] * 5, [(0, 11)])
+    with pytest.raises(ValueError):
+        _seq([-1] * 6, [(0, 6)])
+    # a short ownerless flicker merged into the previous sequence is allowed
+    sid, team, _, n = _seq([0] * 6 + [-1] * 2 + [0] * 3, [(0, 11)])
+    assert n == 1 and (team == 0).all()
+
+
+def test_build_frames_missing_owner_on_filtered_frames_raises():
+    md = _synthetic_match(red_at=4.0)
+    md.own[150:] = -1  # ownerless frames that fail the literal count filter
+    with pytest.raises(ValueError):
+        LF.build_frames(md, dataclasses.replace(DECIDED, player_count_rule="literal"))
+
+
+def test_seq_wait_boundary():
+    el = np.array([1.96, 2.0 - 1e-12, 2.0, 2.04])
+    assert LF.sequence_wait_ok(el, "ge").tolist() == [False, True, True, True]
+    assert LF.sequence_wait_ok(el, "gt").tolist() == [False, False, False, True]
+    _, _, rep = LF.build_frames(_synthetic_match(), dataclasses.replace(DECIDED, seq_wait_boundary="gt"))
+    assert rep["funnel"]["seq_warmup_lt2s"] == 51
 
 
 def test_flicker_merged_into_previous():
@@ -274,6 +334,24 @@ def test_build_frames_end_to_end():
     assert arrays["def_pid"][0][0] == "p0" and arrays["def_xy"].shape == (6, 11, 2)
     f = rep["funnel"]
     assert f["seq_warmup_lt2s"] == 50 and f["selected"] == 6 and f["player_count_mismatch"] == 0
+
+
+def _ball_out_match():
+    md = _synthetic_match()
+    md.Y[100:125, 15] = 34.5  # carrier and ball over the touchline during window 4
+    md.BY[100:125] = 34.5
+    return md
+
+
+def test_ball_out_of_pitch_drop_and_clip():
+    frames, _, rep = LF.build_frames(_ball_out_match(), DECIDED)
+    assert rep["funnel"]["ball_out_of_pitch_dropped"] == 25 and rep["funnel"]["selected"] == 5
+    assert 4 not in frames["window_k"].tolist()
+    frames, _, rep = LF.build_frames(_ball_out_match(), dataclasses.replace(DECIDED, ball_out_of_pitch="clip"))
+    f = rep["funnel"]
+    assert f["ball_out_of_pitch_dropped"] == 0 and f["ball_out_of_pitch_clipped"] == 25
+    assert f["selected"] == 6 and rep["ball_clipped_selected"] == 1
+    assert frames.set_index("window_k").loc[4, "ball_y"] == pytest.approx(-34.0)
 
 
 def test_build_frames_red_card_rules():
