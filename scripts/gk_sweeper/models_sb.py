@@ -13,7 +13,7 @@ runs on an undecided setting.
     xg_empty_fit       G-08      'unpenalized' | 'sklearn_l2'
     xg_set_extrap      G-09      'clip_distance' | 'ray_intersection'
     pshot_rho_sample   G-44      'all_receipts' | 'attacking_half'
-    pshot_extrap       NEW       'clip_distance' | 'ray_intersection'
+    pshot_extrap       G-48      'clip_distance' | 'ray_intersection'
     reverse_rules      G-10      'joint_xg_only'
     pshot_label_rule   G-11      'a' | 'b'
 
@@ -63,6 +63,14 @@ from .config import (
 
 MODELS_DIR = DERIVED_DIR / "models"  # plan 8; GPU code reads from here
 GAM_GRID_LAMBDAS = np.logspace(-3, 3, 11)  # G-07 'gridsearch' candidate (R1)
+N_GAM_TERMS = 2  # s(dist) + s(angle)
+
+
+def gam_lambda_grid() -> np.ndarray:
+    """Diagonal lambda grid for G-07 'gridsearch': shape (11, 2), the same lambda for
+    both smooth terms (R1 wording: 11 points). pygam uses the rows of a 2-D ndarray
+    directly (no Cartesian product); a list of 1-D arrays would give 11**2 combos."""
+    return np.column_stack([GAM_GRID_LAMBDAS] * N_GAM_TERMS)
 PROB_CLIP = 1e-15  # numerical guard for log loss only
 
 # ---------------------------------------------------------------------------
@@ -87,7 +95,7 @@ class SBOptions:
     xg_empty_fit: str | None = None  # G-08
     xg_set_extrap: str | None = None  # G-09
     pshot_rho_sample: str | None = None  # G-44
-    pshot_extrap: str | None = None  # NEW: how p_shot is "fixed at the boundary value"
+    pshot_extrap: str | None = None  # G-48: how p_shot is "fixed at the boundary value"
     reverse_rules: str | None = None  # G-10 (sensitivity variant only)
     pshot_label_rule: str | None = None  # G-11
 
@@ -141,7 +149,8 @@ def opening_angle(x, y):
 def in_shot_triangle(px, py, sx, sy):
     """Closed test: point p inside triangle (shot s, post (0, +3.66), post (0, -3.66)).
 
-    Points on an edge count as inside (plan 4-3 boundary inclusion). Sign-based, so
+    Points on an edge count as inside. The plan text does not state this; boundary
+    inclusion is required to reproduce the plan's sample size 46,825. Sign-based, so
     orientation independent.
     """
     px, py, sx, sy = (np.asarray(a, dtype=float) for a in (px, py, sx, sy))
@@ -362,7 +371,8 @@ def fit_gam(X: np.ndarray, y: np.ndarray, smoothing: str):
     if smoothing == "default":
         gam.fit(X, y)
     elif smoothing == "gridsearch":
-        gam.gridsearch(X, y, lam=GAM_GRID_LAMBDAS, objective="UBRE", progress=False)
+        # explicit diagonal grid (11 candidates), see gam_lambda_grid()
+        gam.gridsearch(X, y, lam=gam_lambda_grid(), objective="UBRE", progress=False)
     else:
         raise NotImplementedError(f"gam_smoothing={smoothing!r}")
     _check_gam_converged(gam)
@@ -448,7 +458,7 @@ def add_pshot(comp: SBComponents, receipts: pd.DataFrame) -> SBComponents:
 
 
 # ---------------------------------------------------------------------------
-# Prediction with extrapolation rules (plan 4-3, G-09, G-10, G-44, NEW)
+# Prediction with extrapolation rules (plan 4-3, G-09, G-10, G-44, G-48)
 # ---------------------------------------------------------------------------
 def _gam_features(x, y, rho: float, rule: str):
     """(dist, angle) at which a GAM is evaluated, with "fixed at the boundary" beyond rho.
@@ -509,7 +519,7 @@ def predict_xg_empty(comp: SBComponents, x, y, variant: str = "main") -> np.ndar
 
 
 def predict_pshot(comp: SBComponents, x, y, variant: str = "main") -> np.ndarray:
-    """p_shot(r); beyond rho_pshot fixed at the boundary value (NEW switch rule).
+    """p_shot(r); beyond rho_pshot fixed at the boundary value (G-48 switch rule).
     G-10 'joint_xg_only' leaves p_shot unchanged in the reverse variant."""
     opts = comp.options
     _check_variant(opts, variant)

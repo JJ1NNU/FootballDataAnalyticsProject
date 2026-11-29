@@ -99,6 +99,25 @@ def test_label_rules(events, a, b):
     assert m.label_receipt(events, 0, "b")[0] == b
 
 
+@pytest.mark.parametrize("events, a, b", [
+    # own Pressure/Duel are outside the lists: (a) skips, (b) ends with 0
+    (seq(ev("Pressure", R), ev("Shot", R)), 1, 0),
+    (seq(ev("Duel", R), ev("Shot", R)), 1, 0),
+    # teammate Pressure/Duel are not skipped as opponent actions; outside the lists
+    (seq(ev("Pressure", MATE), ev("Shot", R)), 1, 0),
+    (seq(ev("Duel", MATE), ev("Shot", R)), 1, 0),
+    # teammate Ball Recovery / 50/50 / Clearance: skipped under (a), 0 under (b)
+    (seq(ev("Ball Recovery", MATE), ev("Shot", R)), 1, 0),
+    (seq(ev("50/50", MATE), ev("Shot", R)), 1, 0),
+    (seq(ev("Clearance", MATE), ev("Shot", R)), 1, 0),
+    # opponent Clearance ends with 0 under both
+    (seq(ev("Clearance", OPP), ev("Shot", R)), 0, 0),
+])
+def test_label_rules_pressure_duel_teammate(events, a, b):
+    assert m.label_receipt(events, 0, "a")[0] == a
+    assert m.label_receipt(events, 0, "b")[0] == b
+
+
 def test_label_rule_unknown():
     with pytest.raises(NotImplementedError):
         m.label_receipt(seq(ev("Shot", R)), 0, "c")
@@ -208,3 +227,31 @@ def test_save_and_lookup(tmp_path):
         assert k in lk
     back = m.load_components(paths["pickle"])
     assert back.rho_set == comp.rho_set and back.options == comp.options
+
+
+# --- CV folds and xG_empty fit ---------------------------------------------
+def test_cv_folds_grouped_and_reproducible():
+    rng = np.random.default_rng(0)
+    groups = rng.integers(0, 60, size=1000)
+    f1 = m.cv_folds(groups, len(groups))
+    f2 = m.cv_folds(groups, len(groups))
+    np.testing.assert_array_equal(f1, f2)
+    assert set(np.unique(f1)) == set(range(config.CV_FOLDS))
+    for g in np.unique(groups):
+        assert len(np.unique(f1[groups == g])) == 1  # a match sits in exactly one fold
+
+
+def test_fit_xg_empty_unpenalized_recovers_coefficients():
+    rng = np.random.default_rng(config.SEED)
+    d = rng.uniform(2.0, 60.0, 50_000)
+    y = (rng.random(d.size) < expit(1.25 - 0.11 * d)).astype(float)
+    a, b = m.fit_xg_empty(d, y, "unpenalized")
+    assert a == pytest.approx(1.25, abs=0.05)
+    assert b == pytest.approx(-0.11, abs=0.003)
+
+
+def test_gam_lambda_grid_is_diagonal():
+    g = m.gam_lambda_grid()
+    assert g.shape == (11, 2)
+    np.testing.assert_allclose(g[:, 0], g[:, 1])
+    np.testing.assert_allclose(g[:, 0], np.logspace(-3, 3, 11))
