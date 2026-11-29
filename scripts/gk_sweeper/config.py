@@ -172,7 +172,7 @@ EXTRAP_FLAG_L_BINS = None  # TBD (question pending)
 # ---------------------------------------------------------------------------
 QUANTILE = 0.5  # plan 4-6 (QuantReg q = 0.5)
 POWELL_MAX_ITER = 50  # plan 4-6
-BOOTSTRAP_N = 1_000  # plan 4-6
+BOOTSTRAP_N = 1_000  # plan 4-6 (RQ2); also c / s_w bootstrap per G-13 (plan 4-4)
 FIXED_DMAX_MIN_B = 68.0  # plan 4-6 (|B| >= 68 m subsample)
 DESC_B_EDGES = (30.0, 45.0, 60.0)  # plan 4-6 (|B| {30-45, 45-60, >=60})
 DESC_L_EDGES = (20.0, 30.0, 40.0)  # plan 4-6 (L {<20, 20-30, 30-40, >=40})

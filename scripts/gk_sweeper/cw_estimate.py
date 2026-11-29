@@ -17,7 +17,15 @@ None and a code path that needs a None switch raises NotImplementedError.
     boundary_rule_detail    G-14      'r2_recommended'
     bootstrap               G-13      'r2_recommended'
     radius_variant_refit_xg G-30(3)   True | False   (only needed when radius != 6)
-    lbfgsb_abnormal         NEW-1     'accept_small_projected_grad'
+    report_sw_at_fallback_ci G-57     True | False   (per-replicate s_w MLE at c = -0.7)
+        None raises only when that output is requested (estimate_cw requests it
+        when the c fallback is active); bootstrap() alone runs with False / None.
+    likelihood_xg_extrap    G-59      'main_rules' | 'exclude_beyond_rho' | 'raw'
+        'main_rules': xG_set / xG_empty with the main extrapolation rules (G-09);
+        'exclude_beyond_rho': drop M shots with |r| > rho_set (count reported;
+        rho_empty > rho_set, so shots beyond rho_empty are dropped too);
+        'raw': model predictions with no extrapolation rule.
+    lbfgsb_abnormal         G-56      'accept_small_projected_grad'
         L-BFGS-B can stop with status 2 ("ABNORMAL", line search cannot decrease the
         objective) when the start is already optimal to floating-point precision.
         None = strict: treat it as a convergence failure (RuntimeError). The value
@@ -41,13 +49,17 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
+from scipy.special import expit
 
 from . import config as cfg
 from .geometry import dist_to_A
 from .models_sb import (
     MODELS_DIR,
     SBComponents,
+    _predict_gam,
     fit_xg_components,
+    goal_distance,
+    opening_angle,
     predict_xg_empty,
     predict_xg_set,
     sample_counts,
@@ -58,7 +70,10 @@ from .obso import return_failure_prob, t_available
 GRID_STEP = 0.01  # G-15 (R2): 0.01 s grid on both c and s_w
 BOUNDARY_TOL = 1e-3  # G-14 (1) (R2): within 1e-3 s of a bound = "touching"
 BOOT_CI = (2.5, 97.5)  # G-13 (R2): percentile 95% interval
-ABNORMAL_PGRAD_TOL = 1e-3  # NEW-1 candidate (log-likelihood units per second)
+LBFGSB_GTOL = 1e-5  # scipy L-BFGS-B defaults, fixed here and recorded in the result
+LBFGSB_FTOL = 2.220446049250313e-09
+LBFGSB_MAXITER = 15000
+ABNORMAL_PGRAD_TOL = 1e-3  # G-56 candidate (log-likelihood units per second)
 PROB_GUARD = 1e-15  # numerical guard for log(p) only (p is a mix of xG values in (0, 1))
 
 _ALLOWED = {
@@ -67,7 +82,20 @@ _ALLOWED = {
     "bootstrap": ("r2_recommended",),
     "radius_variant_refit_xg": (True, False),
     "lbfgsb_abnormal": ("accept_small_projected_grad",),
+    "report_sw_at_fallback_ci": (True, False),
+    "likelihood_xg_extrap": ("main_rules", "exclude_beyond_rho", "raw"),
 }
+_PENDING = {
+    "optimizer": "G-15", "boundary_rule_detail": "G-14", "bootstrap": "G-13",
+    "radius_variant_refit_xg": "G-30", "lbfgsb_abnormal": "G-56",
+    "report_sw_at_fallback_ci": "G-57", "likelihood_xg_extrap": "G-59",
+}
+
+
+def optimizer_settings() -> dict:
+    return {"method": "L-BFGS-B", "gtol": LBFGSB_GTOL, "ftol": LBFGSB_FTOL,
+            "maxiter": LBFGSB_MAXITER, "grid_step": GRID_STEP,
+            "abnormal_pgrad_tol": ABNORMAL_PGRAD_TOL}
 
 
 @dataclass(frozen=True)
@@ -78,13 +106,16 @@ class CWOptions:
     boundary_rule_detail: str | None = None  # G-14 (1)-(4)
     bootstrap: str | None = None  # G-13
     radius_variant_refit_xg: bool | None = None  # G-30 (3)
-    lbfgsb_abnormal: str | None = None  # NEW-1 (None = strict, RuntimeError)
+    lbfgsb_abnormal: str | None = None  # G-56 (None = strict, RuntimeError)
+    report_sw_at_fallback_ci: bool | None = None  # G-57
+    likelihood_xg_extrap: str | None = None  # G-59
 
     def require(self, name: str):
         value = getattr(self, name)
         if value is None:
             raise NotImplementedError(
-                f"CWOptions.{name} is undecided (None); a user decision is required."
+                f"{_PENDING[name]} pending: CWOptions.{name} is undecided (None); "
+                "a user decision is required."
             )
         if value not in _ALLOWED[name]:
             raise NotImplementedError(f"CWOptions.{name}={value!r} is not implemented.")
@@ -137,8 +168,20 @@ def check_sample_sizes(shots_split: pd.DataFrame) -> dict:
     return got
 
 
+def likelihood_xg(comp: SBComponents, rx, ry, mode: str):
+    """xG_set, xG_empty used in the likelihood (G-59 ``mode``)."""
+    if mode in ("main_rules", "exclude_beyond_rho"):  # inside rho_set both are identical
+        return predict_xg_set(comp, rx, ry), predict_xg_empty(comp, rx, ry)
+    if mode == "raw":
+        d = goal_distance(rx, ry)
+        xs = _predict_gam(comp.xg_set_gam, (d, opening_angle(rx, ry)))
+        return xs, expit(comp.xg_empty_a + comp.xg_empty_b * d)
+    raise NotImplementedError(f"likelihood_xg_extrap={mode!r}")
+
+
 def shot_moment_inputs(m_df: pd.DataFrame, comp: SBComponents, radius: float,
-                       gk_speed: float = cfg.GK_SPEED, v_shot: float = cfg.V_SHOT) -> dict:
+                       gk_speed: float = cfg.GK_SPEED, v_shot: float = cfg.V_SHOT,
+                       xg_mode: str = "main_rules") -> dict:
     """t_need, t_avail, xG_set, xG_empty at the shot moment (|r - B| = 0, tau = 0)."""
     rx = m_df["X"].to_numpy(dtype=np.float64)
     ry = m_df["Y"].to_numpy(dtype=np.float64)
@@ -146,12 +189,8 @@ def shot_moment_inputs(m_df: pd.DataFrame, comp: SBComponents, radius: float,
     g = m_df[["GX", "GY"]].to_numpy(dtype=np.float64)
     t_need = dist_to_A(g, r, radius=radius) / gk_speed
     t_avail = t_available(r, (rx, ry), cfg.TAU_CARRIER, v_shot=v_shot)
-    return {
-        "t_need": t_need,
-        "t_avail": t_avail,
-        "xg_set": predict_xg_set(comp, rx, ry),
-        "xg_empty": predict_xg_empty(comp, rx, ry),
-    }
+    xs, xe = likelihood_xg(comp, rx, ry, xg_mode)
+    return {"t_need": t_need, "t_avail": t_avail, "xg_set": xs, "xg_empty": xe}
 
 
 def build_cw_data(shots_common: pd.DataFrame, comp: SBComponents, opts: CWOptions,
@@ -163,6 +202,7 @@ def build_cw_data(shots_common: pd.DataFrame, comp: SBComponents, opts: CWOption
     radius (True) or keep the 6 m xG_set / M and change only A(r) (False).
     Returns (data, components actually used).
     """
+    xg_mode = opts.require("likelihood_xg_extrap")
     if radius == cfg.A_RADIUS:
         split = split_samples(shots_common)
         counts = check_sample_sizes(split)
@@ -178,7 +218,19 @@ def build_cw_data(shots_common: pd.DataFrame, comp: SBComponents, opts: CWOption
     m_df = split.loc[split["is_mid"]]
     even, odd = split_even_odd(m_df)
     even = even.sort_values("match_id", kind="stable")
-    inp = shot_moment_inputs(even, comp, radius, gk_speed, v_shot)
+    d_even = goal_distance(even["X"].to_numpy(dtype=float), even["Y"].to_numpy(dtype=float))
+    xg_info = {
+        "likelihood_xg_extrap": xg_mode,
+        "rho_set": float(comp.rho_set), "rho_empty": float(comp.rho_empty),
+        "n_beyond_rho_set": int(np.sum(d_even > comp.rho_set)),
+        "n_beyond_rho_empty": int(np.sum(d_even > comp.rho_empty)),
+        "n_excluded_beyond_rho": 0,
+    }
+    if xg_mode == "exclude_beyond_rho":
+        keep = d_even <= comp.rho_set
+        xg_info["n_excluded_beyond_rho"] = int((~keep).sum())
+        even = even.loc[keep]
+    inp = shot_moment_inputs(even, comp, radius, gk_speed, v_shot, xg_mode)
     data = CWData(
         match_id=even["match_id"].to_numpy(dtype=np.int64),
         goal=even["goal"].to_numpy(dtype=np.float64),
@@ -187,6 +239,7 @@ def build_cw_data(shots_common: pd.DataFrame, comp: SBComponents, opts: CWOption
             "counts": counts, "n_even": int(len(even)), "goals_even": int(even["goal"].sum()),
             "n_matches_even": int(even["match_id"].nunique()), "n_odd_unused": int(len(odd)),
             "t_need_zero_share": float(np.mean(inp["t_need"] == 0.0)),
+            **xg_info,
         },
         **inp,
     )
@@ -217,8 +270,6 @@ def loglik_and_grad(data: CWData, c: float, s_w: float, weights=None):
     cfg.W_DENOM_FLOOR as in obso.return_failure_prob). The value is computed with
     ``loglik`` itself, so it is identical to the grid stage.
     """
-    from scipy.special import expit
-
     ta, tn = data.t_avail, data.t_need
     z = (tn - ta - c) / s_w
     z0 = (-ta - c) / s_w
@@ -282,9 +333,10 @@ def _projected_grad(x, g, bounds) -> np.ndarray:
 
 def _lbfgsb(fun, x0, bounds, what: str, opts: CWOptions, stats: dict | None = None):
     """``fun`` returns (objective, gradient). Non-convergence -> RuntimeError (plan has
-    no remedy), except an ABNORMAL stop accepted under the NEW-1 switch."""
+    no remedy), except an ABNORMAL stop accepted under the G-56 switch."""
     x0 = np.asarray(x0, dtype=np.float64)
-    res = minimize(fun, x0, method="L-BFGS-B", jac=True, bounds=bounds)
+    res = minimize(fun, x0, method="L-BFGS-B", jac=True, bounds=bounds,
+                   options={"gtol": LBFGSB_GTOL, "ftol": LBFGSB_FTOL, "maxiter": LBFGSB_MAXITER})
     if res.success:
         return res
     if res.status == 2 and opts.lbfgsb_abnormal is not None:
@@ -390,14 +442,23 @@ def boundary_side(value: float, bounds: tuple[float, float], opts: CWOptions) ->
 # Bootstrap (G-13)
 # ---------------------------------------------------------------------------
 def bootstrap(data: CWData, opts: CWOptions, grid: _Grid | None = None,
-              n_boot: int | None = None, seed: int = cfg.SEED) -> dict:
+              n_boot: int | None = None, seed: int = cfg.SEED,
+              request_sw_at_fallback: bool = False) -> dict:
     """Match-level resampling of the even M matches, xG fixed, percentile 95% CI.
 
-    Each replicate re-runs the joint fit (and the s_w profile at c = -0.7). ``n_boot``
-    overrides the 1,000 replicates for diagnostics only.
+    Each replicate re-runs the joint fit; the s_w profile at c = -0.7 is added only
+    if G-57 is True (requesting it with G-57 = None raises). ``n_boot`` overrides
+    the 1,000 replicates for diagnostics only.
     """
     opts.require("bootstrap")
     opts.require("optimizer")
+    do_sf = opts.report_sw_at_fallback_ci
+    if do_sf is None:
+        if request_sw_at_fallback:
+            opts.require("report_sw_at_fallback_ci")
+        do_sf = False
+    else:
+        do_sf = opts.require("report_sw_at_fallback_ci")
     grid = grid or _Grid(data)
     n = cfg.BOOTSTRAP_N if n_boot is None else int(n_boot)
     rng = np.random.default_rng(seed)
@@ -408,19 +469,26 @@ def bootstrap(data: CWData, opts: CWOptions, grid: _Grid | None = None,
         counts = np.bincount(draw, minlength=grid.n_match)
         fj = fit_joint(data, opts, grid, counts, stats)
         cs[b], ss[b] = fj["c"], fj["s_w"]
-        sf[b] = fit_sw_at_c(data, cfg.C_FALLBACK, opts, grid, counts, stats)["s_w"]
+        if do_sf:
+            sf[b] = fit_sw_at_c(data, cfg.C_FALLBACK, opts, grid, counts, stats)["s_w"]
     with np.errstate(invalid="ignore", divide="ignore"):
         rho = float(np.corrcoef(cs, ss)[0, 1]) if np.std(cs) > 0 and np.std(ss) > 0 else float("nan")
-    return {
+    out = {
         "n_boot": n, "seed": seed,
         "c_ci": tuple(float(v) for v in np.percentile(cs, BOOT_CI)),
         "s_w_ci": tuple(float(v) for v in np.percentile(ss, BOOT_CI)),
-        "s_w_at_c_fallback_ci": tuple(float(v) for v in np.percentile(sf, BOOT_CI)),
         "rho": rho,
         "c_lower_bound_share": float(np.mean(cs - cfg.C_BOUNDS[0] <= BOUNDARY_TOL)),
+        "c_upper_bound_share": float(np.mean(cfg.C_BOUNDS[1] - cs <= BOUNDARY_TOL)),
+        "s_w_lower_bound_share": float(np.mean(ss - cfg.SW_BOUNDS[0] <= BOUNDARY_TOL)),
+        "s_w_upper_bound_share": float(np.mean(cfg.SW_BOUNDS[1] - ss <= BOUNDARY_TOL)),
         "optimizer_stats": stats,
-        "samples": {"c": cs, "s_w": ss, "s_w_at_c_fallback": sf},
+        "samples": {"c": cs, "s_w": ss},
     }
+    if do_sf:
+        out["s_w_at_c_fallback_ci"] = tuple(float(v) for v in np.percentile(sf, BOOT_CI))
+        out["samples"]["s_w_at_c_fallback"] = sf
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +510,7 @@ class CWResult:
     bootstrap: dict
     c_sensitivity: tuple[float, float]
     c_sensitivity_rule: str  # 'pm0.3' | 'bootstrap_ci' | 'pm0.3_after_fallback'
+    optimizer_settings: dict = field(default_factory=optimizer_settings)
     notes: list = field(default_factory=list)
 
 
@@ -482,9 +551,9 @@ def estimate_cw(data: CWData, opts: CWOptions, n_boot: int | None = None) -> CWR
     else:
         c_main, s_main, ll_main, rule = est["c"], est["s_w"], est["loglik"], "estimate"
         variant = None
-    boot = bootstrap(data, opts, grid, n_boot)
+    boot = bootstrap(data, opts, grid, n_boot, request_sw_at_fallback=c_side is not None)
     if stats:
-        notes.append(f"point-estimate optimizer stats (NEW-1): {stats}")
+        notes.append(f"point-estimate optimizer stats (G-56): {stats}")
     sens, sens_rule = c_sensitivity(c_main, c_side is not None, boot["rho"], boot["c_ci"], opts)
     if np.isfinite(boot["rho"]) and abs(boot["rho"]) > cfg.RHO_C_SW_THRESHOLD:
         notes.append(f"|rho(c, s_w)| = {abs(boot['rho']):.3f} > 0.9.")
