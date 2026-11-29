@@ -67,9 +67,11 @@ def estimate_vram_bytes(batch_frames: int, n_slots: int = 31, n_att: int = 11,
     Scoring (T, w, S, dist_to_A) uses ~40 (E, M) FP32/FP64 arrays: 300 bytes per row.
     The total is multiplied by 1.25 for allocator fragmentation.
 
-    With the defaults this is ~1.0 kB per row, i.e. ~57 MB per frame. A T4 has 16 GB
-    (~15.1 GB usable after the CUDA context); keeping 25% headroom (~11 GB) gives a
-    batch of about 190 frames, so batch_frames = 128 is the recommended setting.
+    With the defaults this is ~1.57 kB per row, i.e. ~87 MB per frame (CPU check: the
+    process RSS grew by ~35-40 MB per frame at batch 20, so the estimate is conservative).
+    A T4 has 16 GB (~15.1 GB usable after the CUDA context); keeping 25% headroom
+    (~11.3 GB) allows ~129 frames, so batch_frames = 96 is the recommended setting
+    (8.4 GB); confirm with torch.cuda.max_memory_allocated() in the S10 smoke run.
     """
     na, nd = n_att, n_def
     persistent = 4 * (3 * nd + 2 * na) + 4 * (na + nd) + 4 * 5 + 8 + 8
@@ -375,7 +377,6 @@ def _t(x, dev, dtype=F32):
 
 def _score(C, fe, ctx, *, c, s_w, b, tau, v_shot, a_radius, t_sigma, t_alpha, models):
     """O, sum T*C and mean w for every evaluation (FP64 cell sums)."""
-    dev = C.device
     d2 = ctx["d2_ball"]                                     # (F, M)
     g = torch.exp(-0.5 * d2 / t_sigma ** 2)
     t_raw = g[fe] * torch.pow(C, t_alpha) * ctx["area"]     # (E, M) FP32
@@ -411,8 +412,10 @@ def _run_batch(preps: list, frames_idx: list, params: PPCFParams, sw: dict, sk: 
     E = fe_np.size
     cells = _t(cells_np, dev)
     cx, cy = cells[:, 0], cells[:, 1]
-    na = max(p.att_xy.shape[0] for p in preps)
-    no = max(p.out_xy.shape[0] for p in preps)
+    # Fixed padding width (11 attackers, 10 outfield defenders) so that FP32 reductions
+    # over players do not depend on which frames share a batch.
+    na = max([cfg.PLAYERS_PER_TEAM] + [p.att_xy.shape[0] for p in preps])
+    no = max([cfg.PLAYERS_PER_TEAM - 1] + [p.out_xy.shape[0] for p in preps])
     att_xy, att_p = _pad([p.att_xy for p in preps], na)
     att_v, _ = _pad([p.att_v for p in preps], na)
     out_xy, out_p = _pad([p.out_xy for p in preps], no)

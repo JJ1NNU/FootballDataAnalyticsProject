@@ -47,14 +47,14 @@
 |---|---|---|---|---|
 | S00 | 기획서 전체 명세 감사와 빈칸 질의 | spec-auditor | — | 질의 중 (R1~R3 답 대기) |
 | S01 | 환경·코드 골격·원자료 확보 | data-engineer | — | 질의 중 (구현·감사 완료, 3-1 문구 정정 Q0 대기) |
-| S02 | 분석 프레임 적재 (3절) | data-engineer | E01 | 대기 |
-| S03 | StatsBomb 학습 부품 (4-3) | stat-modeler | E02 | 대기 |
-| S04 | c·s_w 추정 (4-4) | stat-modeler | E03 | 대기 |
+| S02 | 분석 프레임 적재 (3절) | data-engineer | E01 | 스위치 구현·감사 완료, 질의 대기 |
+| S03 | StatsBomb 학습 부품 (4-3) | stat-modeler | E02 | 스위치 구현·감사 완료, 질의 대기 |
+| S04 | c·s_w 추정 (4-4) | stat-modeler | E03 | 스위치 구현·감사 완료, 질의 대기 |
 | S05 | 좌표·동기화 검증 (5-1·5-2) | data-engineer | E04 | 대기 |
-| S06 | OBSO CPU 기준 구현 (4-1·4-2·4-4) | obso-engineer | E05 | 대기 |
+| S06 | OBSO CPU 기준 구현 (4-1·4-2·4-4) | obso-engineer | E05 | 스위치 구현·감사 완료, 질의 대기 |
 | S07 | C 검증·주 설정 확정 (5-3) | obso-engineer | E06 | 대기 |
 | S08 | b 선택 (4-4) | stat-modeler | E07 | 대기 |
-| S09 | GPU FP32 구현 | obso-engineer | (E08에 포함) | 대기 |
+| S09 | GPU FP32 구현 | obso-engineer | (E08에 포함) | FP32 이식 완료, G-60 질의 대기 |
 | S10 | Kaggle 연동 | 총괄·kaggle-runner | — | 대기 |
 | S11 | 예비 실험 (4-7) | obso-engineer·kaggle-runner | E08 | 대기 |
 | S12 | 본 계산 (4-1·4-5) | kaggle-runner | E09 | 대기 |
