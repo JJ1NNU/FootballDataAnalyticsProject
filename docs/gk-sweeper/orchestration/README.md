@@ -34,10 +34,10 @@
 |---|---|---|---|
 | P0 기반 | `P0-foundation.md` | S00–S01 | — |
 | P1 데이터·학습 부품 | `P1-data-models.md` | S02–S05 | — |
-| P2 OBSO 구현·설정 확정 | `P2-obso-config.md` | S06–S08 | 준비 완료 **12-03** |
-| P3 GPU·본 계산 | `P3-gpu-main.md` | S09–S12 | 본 계산 완료 **12-06** |
-| P4 분석·검증 | `P4-analysis.md` | S13–S18 | 분석·검증 완료 **12-10** |
-| P5 레포트 | `P5-report.md` | S19–S21 | 레포트 완성 **12-12** |
+| P2 OBSO 구현·설정 확정 | `P2-obso-config.md` | S06–S08 | 준비 완료 **12-09** |
+| P3 GPU·본 계산 | `P3-gpu-main.md` | S09–S12 | 본 계산 완료 **12-12** |
+| P4 분석·검증 | `P4-analysis.md` | S13–S18 | 분석·검증 완료 **12-16** |
+| P5 레포트 | `P5-report.md` | S19–S21 | 레포트 완성 **12-19** |
 
 체크포인트를 넘기면 기획서 9절의 생략 순서(Metrica → 5-6 비싼 항목 중 오프사이드 고정 외 → 5-5)를 적용할지 사용자에게 질의한다.
 
@@ -63,7 +63,7 @@
 | S15 | S 검증 (5-4) | stat-modeler | E13 | 대기 |
 | S16 | O 외적 타당성 (5-5) | analyst | E14 | 대기 |
 | S17 | 민감도 (5-6) | kaggle-runner·analyst | E15 | 대기 |
-| S18 | Metrica 재현 (7절, 선택) | data-engineer·analyst | E16 | 대기 |
+| S18 | Metrica 재현 (7절, 선택) | data-engineer·analyst | E16 | 생략(D-023) |
 | S19 | 그림 정비 (8절) | analyst | — | 대기 |
 | S20 | 요약 종합·전체 교정 | report-writer | 00-summary | 대기 |
 | S21 | 최종 감사·재현성 점검 | spec-auditor·총괄 | — | 대기 |
