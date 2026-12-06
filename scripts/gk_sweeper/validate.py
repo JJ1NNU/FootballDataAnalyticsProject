@@ -447,6 +447,9 @@ class S53Options:
     # NEW-S07-7: frames compared for the change at frame k: 'adjacent_frames' = SG velocity at
     #   k-1 vs k; 'sg_half_window' = SG velocity at k-3 vs k+3 (the two 7-frame windows meet at k).
     touch_compare: str | None = None
+    # NEW-S07-8: frames right after the pass excluded from the touch search (0 = none; 3 = k <=
+    #   k_pass + 3, where the 'sg_half_window' comparison still contains the kick itself).
+    touch_skip_after_pass_frames: int | None = None
 
 
 _S53_ALLOWED = {
@@ -470,6 +473,7 @@ _S53_PENDING_ID = {
     "s53_carrier": "NEW-S07-3", "s53_logloss_clip": "NEW-S07-4", "s53_calib_bins": "NEW-S07-5",
     "s53_tie_rule": "NEW-S07-6", "endpoint_rule": "G-68", "touch_speed_change_mps": "D-024 thresholds",
     "touch_angle_change_deg": "D-024 thresholds", "touch_radius_m": "D-024", "touch_compare": "NEW-S07-7",
+    "touch_skip_after_pass_frames": "NEW-S07-8",
 }
 
 
@@ -478,6 +482,10 @@ def require53(opts: S53Options, name: str):
     if val is None:
         raise NotImplementedError(
             f"{_S53_PENDING_ID[name]} pending: S53Options.{name} is undecided (user decision needed).")
+    if name == "touch_skip_after_pass_frames":
+        if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or val < 0:
+            raise ValueError(f"S53Options.{name}={val!r} must be an int >= 0")
+        return int(val)
     if name in _S53_NUMERIC:
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not np.isfinite(val):
             raise ValueError(f"S53Options.{name}={val!r} must be a finite number")
@@ -684,11 +692,13 @@ def touch_changes(VBX, VBY, seg, compare: str):
 
 
 def first_touch(bx, by, px, py, k_pass: int, k_stop: int, passer: int, dspeed, dangle,
-                radius: float, speed_thr: float, angle_thr: float) -> dict:
+                radius: float, speed_thr: float, angle_thr: float, skip_after_pass: int = 0) -> dict:
     """D-024 end point: first k in (k_pass, k_stop] with a player within `radius` of the ball
     and (dspeed[k] >= speed_thr or dangle[k] >= angle_thr). The passer is ignored while still
     within `radius` right after the pass (initial run only; passer < 0 = unknown, no exclusion).
-    px, py: (n, players). The touching player is the nearest eligible player within radius."""
+    px, py: (n, players). The touching player is the nearest eligible player within radius.
+    skip_after_pass: frames k <= k_pass + skip_after_pass are not candidates (the passer's
+    initial run is still tracked through them)."""
     px, py = np.asarray(px), np.asarray(py)
     passer_left = passer < 0
     for k in range(int(k_pass) + 1, int(k_stop) + 1):
@@ -699,7 +709,7 @@ def first_touch(bx, by, px, py, k_pass: int, k_stop: int, passer: int, dspeed, d
                 d[passer] = np.inf
             else:
                 passer_left = True
-        if not (d <= radius).any():
+        if k <= k_pass + skip_after_pass or not (d <= radius).any():
             continue
         if (np.nan_to_num(dspeed[k], nan=-np.inf) >= speed_thr
                 or np.nan_to_num(dangle[k], nan=-np.inf) >= angle_thr):
@@ -768,6 +778,7 @@ def s53_match(md: LF.MatchData, extras: pd.DataFrame, fopts: LF.FrameOptions, op
         t_speed = require53(opts, "touch_speed_change_mps")
         t_angle = require53(opts, "touch_angle_change_deg")
         t_cmp = require53(opts, "touch_compare")
+        t_skip = require53(opts, "touch_skip_after_pass_frames")
     fix = LF.require(fopts, "fix_misassigned_period")
     rule = LF.require(fopts, "player_count_rule")
     polyorder = LF.require(fopts, "sg_polyorder")
@@ -839,7 +850,8 @@ def s53_match(md: LF.MatchData, extras: pd.DataFrame, fopts: LF.FrameOptions, op
             continue
         if endpoint == "strict_first_touch":
             ft = first_touch(md.BX, md.BY, md.X, md.Y, kp, touch_stop_frame(md.alive, kp, kn),
-                             pidx.get(str(ev.at[i, "pid"]), -1), dspeed, dangle, t_radius, t_speed, t_angle)
+                             pidx.get(str(ev.at[i, "pid"]), -1), dspeed, dangle, t_radius, t_speed, t_angle,
+                             t_skip)
             if ft["missing"]:
                 r["touch_missing"] = True
                 r["reason"] = "no_touch_detected"

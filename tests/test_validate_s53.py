@@ -20,7 +20,7 @@ OPTS = V.S53Options(s53_pass_population="open_play_all", s53_next_event="next_in
                     s53_tie_rule="stop", endpoint_rule="next_event_ball",
                     # test-only values; the D-024 thresholds are pending (user decision)
                     touch_speed_change_mps=2.0, touch_angle_change_deg=20.0,
-                    touch_compare="sg_half_window")
+                    touch_compare="sg_half_window", touch_skip_after_pass_frames=0)
 OBSO_KW = dict(laurie_shortcuts=False, integration_start="ball_arrival", exempt_ball_carrier=True,
                ppcf_overflow="normalize_if_over_1")
 FPS = 25.0
@@ -387,12 +387,13 @@ def test_match_strict_first_touch_endpoint():
     assert tab.loc[0, "reason"] == "no_touch_detected" and tab.loc[0, "touch_missing"]
 
 
-@pytest.mark.parametrize("name", ["touch_speed_change_mps", "touch_angle_change_deg", "touch_compare"])
+@pytest.mark.parametrize("name", ["touch_speed_change_mps", "touch_angle_change_deg", "touch_compare",
+                                  "touch_skip_after_pass_frames"])
 def test_strict_touch_pending_raises(name):
     ev, ex = _events([dict(ts=4.8), dict(ts=6.4)])
     md, extras = _match(ev, ex)
     strict = dataclasses.replace(OPTS, endpoint_rule="strict_first_touch", **{name: None})
-    with pytest.raises(NotImplementedError, match="D-024 thresholds pending|NEW-S07-7"):
+    with pytest.raises(NotImplementedError, match="D-024 thresholds pending|NEW-S07-7|NEW-S07-8"):
         V.s53_match(md, extras, FOPTS, strict, SYNC, OBSO_KW)
     # the plan rule needs none of them
     V.s53_match(md, extras, FOPTS, dataclasses.replace(OPTS, **{name: None}), SYNC, OBSO_KW)
@@ -406,3 +407,19 @@ def test_endpoint_rule_none_and_bad_values():
     with pytest.raises(ValueError):
         V.require53(dataclasses.replace(OPTS, touch_speed_change_mps=-1.0), "touch_speed_change_mps")
     assert V.require53(OPTS, "touch_radius_m") == 2.0
+
+
+def test_first_touch_skip_after_pass():
+    # a non-passer stands next to the kick: with skip 0 the kick counts as its touch,
+    # with skip 3 the frames k <= k_pass + 3 are not candidates
+    n = 60
+    v = np.where(np.arange(n) < 3, 0.0, 15.0)
+    x = np.r_[0.0, np.cumsum(v[:-1] / FPS)]
+    bx, by, px, py, ds, da = _touch_inputs(x, np.zeros(n), [(0.0, 0.5), (0.5, -1.0)])
+    ft0 = V.first_touch(bx, by, px, py, 2, n - 1, 0, ds, da, 2.0, 2.0, 20.0, 0)
+    assert not ft0["missing"] and ft0["player"] == 1 and ft0["k_end"] <= 5
+    ft3 = V.first_touch(bx, by, px, py, 2, n - 1, 0, ds, da, 2.0, 2.0, 20.0, 3)
+    assert ft3["missing"] or ft3["k_end"] > 5
+    with pytest.raises(ValueError):
+        V.require53(dataclasses.replace(OPTS, touch_skip_after_pass_frames=-1), "touch_skip_after_pass_frames")
+    assert V.require53(dataclasses.replace(OPTS, touch_skip_after_pass_frames=3), "touch_skip_after_pass_frames") == 3

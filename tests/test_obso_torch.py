@@ -6,6 +6,7 @@ recomputation of near-threshold PPCF rows (D-041) is on by default.
 """
 
 import json
+import os
 
 import numpy as np
 import pandas as pd
@@ -76,6 +77,11 @@ COMBOS = {
                                                         cfg.LOT_KAPPA_DEF,
                                                         gk_lambda_box_only=False)),
 }
+# GK_TORCH_FAST=1: only two representative combinations (shortcuts on with the decided
+# switches, and the shortcut-free 'zero' start that showed the most decision flips).
+FAST_COMBOS = ("LT_ET_BT_keep_proj", "LF_zero_ET_BT_norm")
+if os.environ.get("GK_TORCH_FAST") == "1":
+    COMBOS = {k: COMBOS[k] for k in FAST_COMBOS}
 SCORE = dict(c=-0.7, s_w=0.3, b=0.25)
 METRIC_KEYS_EXACT = ("d_star", "d_hi", "d_lo", "d_top", "censored_right", "censored_left", "shape")
 METRIC_KEYS_CONT = ("O_star", "O_min", "delta_O", "R", "delta_d", "E")
@@ -127,6 +133,8 @@ def test_matches_cpu_reference(computed, name):
         assert np.array_equal(r["n_not_converged"], g["n_not_converged"])
         assert np.array_equal(r["n_offside"], g["n_offside"])
         assert r["n_not_converged_total"] == g["n_not_converged_total"]
+        assert g["n_fp64_recomputed"].shape == g["O"].shape
+        assert g["n_fp64_recomputed_total"] == g["n_fp64_recomputed"].sum() + g["n_fp64_recomputed_obs"]
         for k in ("d_max", "d_top", "d_obs", "d_obs_clipped"):
             assert r[k] == g[k]
 
@@ -204,6 +212,107 @@ def test_w_port_zero_inside_monotone_and_floor():
         assert np.all(w[0] == 0.0)
         assert np.all(np.diff(w, axis=0) >= 0) and np.all((w >= 0) & (w <= 1))
         assert np.max(np.abs(w - ref)) < 1e-6
+
+
+# ---------------------------------------------------------------------------
+# D-041: FP64 recomputation of near-threshold PPCF rows
+# ---------------------------------------------------------------------------
+def _rand_rows(n, seed, laurie_like=True):
+    rng = np.random.default_rng(seed)
+    t_ball = rng.uniform(0.0, 5.0, n)
+    ta = rng.uniform(0.7, 12.0, (n, 11))
+    td = rng.uniform(0.7, 12.0, (n, 11))
+    ta[rng.random((n, 11)) < 0.1] = np.inf  # offside / absent
+    lam = np.full((n, 11), obso.SPEARMAN_PARAMS.lambda_def)
+    lam[: n // 2, 0] *= cfg.GK_LAMBDA_MULT
+    return t_ball, ta, td, lam
+
+
+@pytest.mark.parametrize("laurie,start", [(True, "ball_arrival"), (False, "ball_arrival"),
+                                          (False, "zero")])
+def test_ppcf_rows_fp64_equals_reference(laurie, start):
+    """In FP64 the row integrator is the reference ppcf_from_tti (same decisions)."""
+    prm = obso.SPEARMAN_PARAMS
+    t_ball, ta, td, lam = _rand_rows(400, 5)
+    pa, pd_, nc = obso.ppcf_from_tti(t_ball, ta, td,
+                                      lam, prm, laurie_shortcuts=laurie,
+                                      integration_start=None if laurie else start,
+                                      ppcf_overflow="normalize_if_over_1")
+    t0 = t_ball - prm.dt if start == "ball_arrival" else np.full(t_ball.shape, -prm.dt)
+    ns = np.ceil((t_ball + prm.t_max - t0) / prm.dt).astype(np.int64)
+    T = lambda x: torch.as_tensor(x, dtype=torch.float64)  # noqa: E731
+    ga, gd, gnc, near = ot._ppcf_rows(T(t_ball), torch.as_tensor(ns), T(ta),
+                                      torch.as_tensor(np.isfinite(ta)), T(td),
+                                      torch.ones(td.shape, dtype=torch.bool), T(lam), prm,
+                                      laurie, start, "normalize_if_over_1")
+    assert np.allclose(ga.numpy(), pa, rtol=0, atol=1e-12)
+    assert np.allclose(gd.numpy(), pd_, rtol=0, atol=1e-12)
+    assert np.array_equal(gnc.numpy(), nc)
+    assert near.dtype == torch.bool
+
+
+def test_near_flags_shortcut_margin():
+    """Rows within 1e-5 of the defence-wins shortcut are flagged, clear ones are not."""
+    prm = obso.SPEARMAN_PARAMS
+    n = 4
+    t_ball = np.zeros(n)
+    td = np.full((n, 2), 1.0)
+    gap = np.array([5e-6, -5e-6, 1e-3, -1e-3])  # tmin_a - max(t_ball, tmin_d) - ttc_def
+    ta = np.column_stack([1.0 + prm.ttc_def + gap, np.full(n, 30.0)])
+    lam = np.full((n, 2), prm.lambda_def)
+    ns = np.full(n, 300, dtype=np.int64)
+    T = lambda x: torch.as_tensor(x, dtype=torch.float64)  # noqa: E731
+    _, pdef, _, near = ot._ppcf_rows(T(t_ball), torch.as_tensor(ns), T(ta),
+                                     torch.ones(ta.shape, dtype=torch.bool), T(td),
+                                     torch.ones(td.shape, dtype=torch.bool), T(lam), prm,
+                                     True, "ball_arrival", "keep")
+    near = near.numpy()
+    assert near[0] and near[1]
+    assert not near[2]
+    assert pdef.numpy()[0] == 1.0 and pdef.numpy()[2] == 1.0 and pdef.numpy()[3] < 1.0
+
+
+def test_fp64_recompute_removes_cell_flips(frames, monkeypatch):
+    """Per-cell C of the FP32 path with D-041 matches the FP64 reference to < 1e-5 in every
+    cell (without it, convergence / shortcut flips give |dC| ~ 1e-3 in a few cells)."""
+    ps, xs, xe = _fake_models()
+    sw = COMBOS["LT_ET_BT_keep_proj"]
+    fr = frames  # the flips (2 cells in 20 frames) occur in this set
+    cap = []
+    orig = ot._score
+
+    def spy(C, fe, ctx, **kw):
+        cap.append(C.clone())
+        return orig(C, fe, ctx, **kw)
+    monkeypatch.setattr(ot, "_score", spy)
+    cells, _ = obso.make_grid()
+    start = ot._validate_switches(obso.SPEARMAN_PARAMS, sw["laurie_shortcuts"], None,
+                                  sw["exempt_ball_carrier"], sw["ball_cell_eval_at_B"],
+                                  sw["dobs_mode"], sw["ppcf_overflow"], None)
+    ref = []
+    for k, f in enumerate(fr):
+        hp = ot._host_prep(f, k, {"p_shot": ps, "xg_set": xs, "xg_empty": xe},
+                           obso.SPEARMAN_PARAMS, start, sw["ball_cell_eval_at_B"],
+                           sw["dobs_mode"], cfg.DEPTH_GRID_STEP, cells)
+        prep = obso.prepare_frame(f, ps, xs, xe, obso.SPEARMAN_PARAMS,
+                                  ball_cell_eval_at_B=sw["ball_cell_eval_at_B"])
+        for xy, v in zip(hp.slot_xy, hp.slot_v):
+            ref.append(obso.evaluate_gk_state(
+                f, prep, xy, v, obso.SPEARMAN_PARAMS, **SCORE,
+                laurie_shortcuts=sw["laurie_shortcuts"],
+                exempt_ball_carrier=sw["exempt_ball_carrier"],
+                ppcf_overflow=sw["ppcf_overflow"], return_maps=True)["C"])
+    ref = np.array(ref)
+    worst = {}
+    for rec in (False, True):
+        cap.clear()
+        res = ot.counterfactual_curves(fr, ps, xs, xe, **SCORE, batch_size=len(fr),
+                                       fp64_recompute=rec, **sw)
+        worst[rec] = float(np.abs(cap[0].numpy().astype(np.float64) - ref).max())
+        n = sum(r["n_fp64_recomputed_total"] for r in res)
+        assert (n > 0) == rec
+    print(f"\nmax per-cell |dC|: FP32 only {worst[False]:.2e}, with D-041 {worst[True]:.2e}")
+    assert worst[True] < 1e-5
 
 
 # ---------------------------------------------------------------------------
