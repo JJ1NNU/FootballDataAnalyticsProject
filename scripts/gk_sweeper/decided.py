@@ -97,6 +97,7 @@ S05_SYNC = {
     "s51_sign_rule": "both",  # D-048 (G-64 (a))
     "offset_tie_rule": "min_abs",  # D-048 (G-65 (a))
     "offset_apply_rule": "search_if_exceeds",  # D-048 (G-66 (a))
+    "sync_frame_tie": EVENTS["frame_tie"],  # D-048 (G-67 (a))
 }
 
 # validate.S53Options (plan 5-3, S07). The touch thresholds are not a single value (D-050):

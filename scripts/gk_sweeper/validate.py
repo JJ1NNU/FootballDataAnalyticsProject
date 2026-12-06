@@ -27,9 +27,9 @@ from gk_sweeper import obso as O
 # plan 5-1: GK x within 5-25 m, gap L - x_GK within 10-35 m (inclusive bounds)
 S51_GK_X_RANGE = (5.0, 25.0)
 S51_GAP_RANGE = (10.0, 35.0)
-# plan 5-2: offsets searched over -2..+2 s in 0.04 s steps; plan threshold text "<= 3 m"
+# plan 5-2: offsets searched over -2..+2 s in 0.04 s steps; threshold 3.5 m (D-031)
 SYNC_OFFSET_MIN, SYNC_OFFSET_MAX, SYNC_OFFSET_STEP = -2.0, 2.0, 0.04
-PLAN_SYNC_THRESHOLD_M = 3.0  # plan text only; the applied value is S05Options.sync_threshold_m (G-12)
+PLAN_SYNC_THRESHOLD_M = 3.5  # plan 5-2 (D-031); the applied value is S05Options.sync_threshold_m
 SYNC_EVENT_TYPE = "PASS"     # plan 5-2 "패스 시작 좌표"
 S05_OUT = {"s51": C.DERIVED_DIR / "s05_coords.json", "s52": C.DERIVED_DIR / "s05_sync.json"}
 CHECK_DIR = LF.CACHE_DIR / "check_s05"
@@ -65,6 +65,8 @@ class S05Options:
     # NEW-S05-3: 'search_if_exceeds' = offset 0 when the offset-0 median passes, search only
     #   otherwise (plan text "넘으면 ... 탐색"); 'always_best' = always apply the best offset.
     offset_apply_rule: str | None = None
+    # G-67: event exactly between two frames: 'earlier' = previous frame (D-048).
+    sync_frame_tie: str | None = None
 
 
 _ALLOWED = {
@@ -74,11 +76,12 @@ _ALLOWED = {
     "sync_fail_action": ("stop", "exclude_half"),
     "offset_tie_rule": ("min_abs",),
     "offset_apply_rule": ("search_if_exceeds", "always_best"),
+    "sync_frame_tie": ("earlier",),
 }
 _PENDING_ID = {
     "s51_frames": "G-16", "s51_sign_rule": "NEW-S05-1", "sync_reference": "G-12",
     "sync_threshold_m": "G-12", "sync_fail_action": "G-12", "offset_tie_rule": "NEW-S05-2",
-    "offset_apply_rule": "NEW-S05-3",
+    "offset_apply_rule": "NEW-S05-3", "sync_frame_tie": "G-67",
 }
 
 
@@ -221,12 +224,15 @@ def _ref_xy(md: LF.MatchData, ev: pd.DataFrame, reference: str):
     raise ValueError(reference)
 
 
-def event_distances(md: LF.MatchData, ev: pd.DataFrame, offset_s: float, reference: str):
+def event_distances(md: LF.MatchData, ev: pd.DataFrame, offset_s: float, reference: str,
+                    frame_tie: str | None = None):
     """Distance between event start (raw per-half metres) and the reference at the tracking
-    frame nearest ts + offset_s in the same period (load_frames.nearest_frame). Returns
+    frame nearest ts + offset_s in the same period (load_frames.nearest_frame, tie rule
+    ``frame_tie``: None = legacy, 'earlier' = G-67). Returns
     (distance array with NaN where unavailable, matched indices, unknown-passer mask)."""
     f, unknown = _ref_xy(md, ev, reference)
-    k = LF.nearest_frame(md.period, md.ts, ev["period"].to_numpy(), ev["ts"].to_numpy() + offset_s)
+    k = LF.nearest_frame(md.period, md.ts, ev["period"].to_numpy(), ev["ts"].to_numpy() + offset_s,
+                         tie=frame_tie)
     d = np.full(len(ev), np.nan)
     ok = k >= 0
     x, y = f(np.maximum(k, 0))
@@ -234,7 +240,8 @@ def event_distances(md: LF.MatchData, ev: pd.DataFrame, offset_s: float, referen
     return d, k, unknown
 
 
-def s52_curves(md: LF.MatchData, ev: pd.DataFrame, reference: str, offsets=None) -> dict:
+def s52_curves(md: LF.MatchData, ev: pd.DataFrame, reference: str, offsets=None,
+               frame_tie: str | None = None) -> dict:
     """{period: DataFrame(offset, median, n_used)} over the offset grid (no judgment)."""
     offsets = sync_offsets_grid() if offsets is None else np.asarray(offsets, dtype=np.float64)
     out = {}
@@ -242,7 +249,7 @@ def s52_curves(md: LF.MatchData, ev: pd.DataFrame, reference: str, offsets=None)
         e = ev[ev["period"] == p].reset_index(drop=True)
         meds, ns = [], []
         for o in offsets:
-            d, _, _ = event_distances(md, e, float(o), reference)
+            d, _, _ = event_distances(md, e, float(o), reference, frame_tie)
             ns.append(int(np.isfinite(d).sum()))
             meds.append(float(np.nanmedian(d)) if ns[-1] else np.nan)
         out[p] = pd.DataFrame(dict(offset=offsets, median=meds, n_used=ns))
@@ -269,13 +276,14 @@ def choose_offset(offsets, medians, tie_rule: str) -> float:
     return float(cand[0])
 
 
-def s52_half_rows(md: LF.MatchData, ev: pd.DataFrame, reference: str, tie_rule: str) -> list:
+def s52_half_rows(md: LF.MatchData, ev: pd.DataFrame, reference: str, tie_rule: str,
+                  frame_tie: str | None = None, curves: dict | None = None) -> list:
     """Per period diagnostics: offset-0 median, best offset (tie_rule), drop counts."""
     rows = []
-    curves = s52_curves(md, ev, reference)
+    curves = s52_curves(md, ev, reference, frame_tie=frame_tie) if curves is None else curves
     for p, cur in curves.items():
         e = ev[ev["period"] == p].reset_index(drop=True)
-        d0, k0, unknown = event_distances(md, e, 0.0, reference)
+        d0, k0, unknown = event_distances(md, e, 0.0, reference, frame_tie)
         best = choose_offset(cur["offset"], cur["median"], tie_rule)
         bm = float(cur.loc[np.isclose(cur["offset"], best), "median"].iloc[0])
         rows.append(dict(
@@ -296,9 +304,11 @@ def run_s52(md: LF.MatchData, fopts: LF.FrameOptions, opts: S05Options) -> dict:
     action = require(opts, "sync_fail_action")
     tie = require(opts, "offset_tie_rule")
     apply_rule = require(opts, "offset_apply_rule")
+    frame_tie = require(opts, "sync_frame_tie")
     fix = LF.require(fopts, "fix_misassigned_period")
     ev, ev_counts = pass_events(md, fix)
-    tab = pd.DataFrame(s52_half_rows(md, ev, reference, tie))
+    curves = s52_curves(md, ev, reference, frame_tie=frame_tie)
+    tab = pd.DataFrame(s52_half_rows(md, ev, reference, tie, frame_tie, curves))
     pass0 = tab["median_at0"] <= thr
     if apply_rule == "search_if_exceeds":
         tab["searched"] = ~pass0
@@ -317,7 +327,7 @@ def run_s52(md: LF.MatchData, fopts: LF.FrameOptions, opts: S05Options) -> dict:
             raise SyncCheckFailed(f"5-2 above {thr} m after search: {bad}", tab)
         tab.loc[~tab["pass"], "excluded"] = True
     offsets = {(md.mid, int(r.period)): float(r.offset_s) for r in tab.itertuples()}
-    return dict(table=tab, offsets=offsets, event_counts=ev_counts,
+    return dict(table=tab, offsets=offsets, event_counts=ev_counts, curves=curves,
                 excluded_halves=[(md.mid, int(r.period)) for r in tab.itertuples() if r.excluded])
 
 
@@ -386,6 +396,80 @@ def run_s05(mids, fopts: LF.FrameOptions, opts: S05Options, out: dict = S05_OUT)
     save_s05_json(dict(options=opts, frame_options=fopts, table=t52, offsets=offsets_to_json(offs),
                        excluded_halves=excl, all_pass=bool(t52["pass"].all())), out["s52"])
     return dict(s51=t51, s52=t52, offsets=offs, excluded_halves=excl)
+
+
+S05_REPORT_DIR = C.REPO_ROOT / "docs" / "gk-sweeper" / "report"
+
+
+def load_s05_curves(mids, out: dict = S05_OUT) -> pd.DataFrame:
+    """Offset-search curves of every half from the per-match S05 JSON files."""
+    rows = []
+    for m in mids:
+        d = json.loads(Path(out["s52"]).with_name(f"s05_{m}.json").read_text())
+        for p, cur in d["s52"]["curves"].items():
+            c = pd.DataFrame(cur)
+            c.insert(0, "period", int(p))
+            c.insert(0, "match_id", m)
+            rows.append(c)
+    return pd.concat(rows, ignore_index=True)
+
+
+def export_s05_report(res: dict, mids, report_dir: Path = S05_REPORT_DIR, out: dict = S05_OUT) -> list:
+    """Report tables (E04-*.csv) and figures (E04-*.png) for 5-1 / 5-2."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    tab_dir, fig_dir = Path(report_dir) / "tables", Path(report_dir) / "figures"
+    tab_dir.mkdir(parents=True, exist_ok=True)
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    t51, t52 = res["s51"].copy(), res["s52"].copy()
+    curves = load_s05_curves(mids, out)
+    paths = []
+    for name, df in (("E04-coords.csv", t51), ("E04-sync.csv", t52), ("E04-sync-curves.csv", curves)):
+        df.to_csv(tab_dir / name, index=False, float_format="%.4f")
+        paths.append(tab_dir / name)
+
+    # Figure 1: 5-1 GK x and gap per team-half, with the plan ranges
+    lab = [f"{r.match_id} T{r.team} H{r.period}" for r in t51.itertuples()]
+    y = np.arange(len(t51))
+    fig, axes = plt.subplots(1, 2, figsize=(9, 7), sharey=True)
+    for ax, col, rng, title in ((axes[0], "gk_x_med", S51_GK_X_RANGE, "GK x median (m)"),
+                                (axes[1], "gap_med", S51_GAP_RANGE, "L - x_GK median (m)")):
+        ax.axvspan(*rng, color="C2", alpha=0.15, label=f"plan range {rng[0]:g}-{rng[1]:g} m")
+        ax.scatter(t51[col], y, c=np.where(t51["pass"], "C0", "C3"), s=18, zorder=3)
+        ax.set_xlabel(title)
+        ax.set_xlim(0, 40)
+        ax.grid(axis="x", alpha=0.3)
+        ax.legend(fontsize=8, loc="lower right")
+    axes[0].set_yticks(y, lab, fontsize=7)
+    axes[0].invert_yaxis()
+    fig.suptitle("E04 (5-1): goalkeeper depth and gap to the last defender, per team and half")
+    fig.tight_layout()
+    fig.savefig(fig_dir / "E04-coords.png", dpi=130)
+    plt.close(fig)
+    paths.append(fig_dir / "E04-coords.png")
+
+    # Figure 2: 5-2 per-half median distance at offset 0 and as applied, threshold line
+    lab = [f"{r.match_id} H{r.period}" for r in t52.itertuples()]
+    x = np.arange(len(t52))
+    thr = float(t52["threshold_m"].iloc[0])
+    fig, ax = plt.subplots(figsize=(9, 4))
+    ax.bar(x - 0.2, t52["median_at0"], 0.4, color="C7", label="offset 0")
+    ax.bar(x + 0.2, t52["median_applied"], 0.4, color="C0", label="applied offset")
+    ax.axhline(thr, color="C3", ls="--", label=f"threshold {thr:g} m")
+    for r, xi in zip(t52.itertuples(), x):
+        if r.searched:
+            ax.annotate(f"{r.offset_s:+.2f} s", (xi + 0.2, r.median_applied), ha="center",
+                        va="bottom", fontsize=7)
+    ax.set_xticks(x, lab, rotation=60, ha="right", fontsize=7)
+    ax.set_ylabel("median passer distance (m)")
+    ax.set_title("E04 (5-2): event start vs passer tracking position, per half")
+    ax.legend(fontsize=8, loc="upper left")
+    fig.tight_layout()
+    fig.savefig(fig_dir / "E04-sync.png", dpi=130)
+    plt.close(fig)
+    paths.append(fig_dir / "E04-sync.png")
+    return paths
 
 
 # ---------------------------------------------------------------------------
@@ -1045,8 +1129,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("mids", nargs="*", default=list(C.IDSSE_MATCH_IDS))
     args = ap.parse_args(argv)
-    # all switches undecided until the user decides (raises NotImplementedError)
-    run_s05(args.mids, LF.FrameOptions(), S05Options())
+    from gk_sweeper import decided as D
+    # decided values (decided.py); G-67 frame tie from EVENTS (D-048)
+    res = run_s05(args.mids, D.frame_options(), D.s05_options(sync_frame_tie=D.EVENTS["frame_tie"]))
+    export_s05_report(res, args.mids)
 
 
 if __name__ == "__main__":

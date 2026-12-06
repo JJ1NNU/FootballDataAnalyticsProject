@@ -43,6 +43,7 @@ Convergence failure has no remedy in the plan -> RuntimeError.
 from __future__ import annotations
 
 import json
+import pickle
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -55,10 +56,13 @@ from . import config as cfg
 from .geometry import dist_to_A
 from .models_sb import (
     MODELS_DIR,
+    REPORT_DIR,
     SBComponents,
     _predict_gam,
+    common_filter,
     fit_xg_components,
     goal_distance,
+    load_shots,
     opening_angle,
     predict_xg_empty,
     predict_xg_set,
@@ -441,6 +445,13 @@ def boundary_side(value: float, bounds: tuple[float, float], opts: CWOptions) ->
 # ---------------------------------------------------------------------------
 # Bootstrap (G-13)
 # ---------------------------------------------------------------------------
+def _corr(a: np.ndarray, b: np.ndarray) -> float:
+    """Pearson correlation; NaN if fewer than 2 values or a constant series."""
+    if a.size < 2 or np.std(a) == 0 or np.std(b) == 0:
+        return float("nan")
+    return float(np.corrcoef(a, b)[0, 1])
+
+
 def bootstrap(data: CWData, opts: CWOptions, grid: _Grid | None = None,
               n_boot: int | None = None, seed: int = cfg.SEED,
               request_sw_at_fallback: bool = False) -> dict:
@@ -471,13 +482,19 @@ def bootstrap(data: CWData, opts: CWOptions, grid: _Grid | None = None,
         cs[b], ss[b] = fj["c"], fj["s_w"]
         if do_sf:
             sf[b] = fit_sw_at_c(data, cfg.C_FALLBACK, opts, grid, counts, stats)["s_w"]
-    with np.errstate(invalid="ignore", divide="ignore"):
-        rho = float(np.corrcoef(cs, ss)[0, 1]) if np.std(cs) > 0 and np.std(ss) > 0 else float("nan")
+    rho = _corr(cs, ss)
+    # plan 4-4 (D-048): rho over the replicates that touch no bound, as a reference
+    c_on = (cs - cfg.C_BOUNDS[0] <= BOUNDARY_TOL) | (cfg.C_BOUNDS[1] - cs <= BOUNDARY_TOL)
+    s_on = (ss - cfg.SW_BOUNDS[0] <= BOUNDARY_TOL) | (cfg.SW_BOUNDS[1] - ss <= BOUNDARY_TOL)
+    interior = ~(c_on | s_on)
     out = {
         "n_boot": n, "seed": seed,
         "c_ci": tuple(float(v) for v in np.percentile(cs, BOOT_CI)),
         "s_w_ci": tuple(float(v) for v in np.percentile(ss, BOOT_CI)),
         "rho": rho,
+        "n_interior": int(interior.sum()),
+        "rho_interior": _corr(cs[interior], ss[interior]),
+        "n_c_on_bound": int(c_on.sum()), "n_s_w_on_bound": int(s_on.sum()),
         "c_lower_bound_share": float(np.mean(cs - cfg.C_BOUNDS[0] <= BOUNDARY_TOL)),
         "c_upper_bound_share": float(np.mean(cfg.C_BOUNDS[1] - cs <= BOUNDARY_TOL)),
         "s_w_lower_bound_share": float(np.mean(ss - cfg.SW_BOUNDS[0] <= BOUNDARY_TOL)),
@@ -511,6 +528,7 @@ class CWResult:
     c_sensitivity: tuple[float, float]
     c_sensitivity_rule: str  # 'pm0.3' | 'bootstrap_ci' | 'pm0.3_after_fallback'
     optimizer_settings: dict = field(default_factory=optimizer_settings)
+    point_optimizer_stats: dict = field(default_factory=dict)  # G-56 accepted stops
     notes: list = field(default_factory=list)
 
 
@@ -528,12 +546,13 @@ def c_sensitivity(c_main: float, c_replaced: bool, rho: float, c_ci, opts: CWOpt
     return (c_main - shift, c_main + shift), "pm0.3"
 
 
-def estimate_cw(data: CWData, opts: CWOptions, n_boot: int | None = None) -> CWResult:
+def estimate_cw(data: CWData, opts: CWOptions, n_boot: int | None = None,
+                grid: _Grid | None = None) -> CWResult:
     """Joint MLE, boundary rules, bootstrap CI / rho and the c sensitivity range."""
     opts.require("optimizer")
     opts.require("boundary_rule_detail")
     opts.require("bootstrap")
-    grid = _Grid(data)
+    grid = grid or _Grid(data)
     stats: dict = {}
     est = fit_joint(data, opts, grid, stats=stats)
     c_side = boundary_side(est["c"], cfg.C_BOUNDS, opts)
@@ -562,7 +581,7 @@ def estimate_cw(data: CWData, opts: CWOptions, n_boot: int | None = None) -> CWR
         c_boundary=c_side, s_w_boundary=s_side, main_rule=rule, c_main=float(c_main),
         s_w_main=float(s_main), loglik_main=float(ll_main), boundary_variant=variant,
         bootstrap=boot, c_sensitivity=tuple(float(v) for v in sens),
-        c_sensitivity_rule=sens_rule, notes=notes,
+        c_sensitivity_rule=sens_rule, point_optimizer_stats=stats, notes=notes,
     )
 
 
@@ -577,3 +596,177 @@ def save_cw_result(res: CWResult, out_dir: Path = MODELS_DIR, tag: str = "r6") -
         json.dump(d, fh, indent=1, default=float)
     np.savez(paths["bootstrap"], **samples)
     return paths
+
+
+# ---------------------------------------------------------------------------
+# S04 driver: main estimate + 5-6 variants (radius {4, 8} m, GK speed {4, 7} m/s)
+# ---------------------------------------------------------------------------
+class _SBUnpickler(pickle.Unpickler):
+    """sb_components.pkl was written from ``python -m`` (classes under ``__main__`` /
+    ``scripts.gk_sweeper``); map them back to the package modules."""
+
+    def find_class(self, module, name):
+        if module == "__main__":
+            module = "gk_sweeper.models_sb"
+        elif module.startswith("scripts.gk_sweeper"):
+            module = module[len("scripts."):]
+        return super().find_class(module, name)
+
+
+def load_sb_components(path: Path = MODELS_DIR / "sb_components.pkl") -> SBComponents:
+    with open(path, "rb") as fh:
+        return _SBUnpickler(fh).load()
+
+
+# tag -> (radius, gk_speed); 'main' is the plan 4-4 setting, the rest are 5-6 variants
+S04_SETTINGS = {
+    "main": (cfg.A_RADIUS, cfg.GK_SPEED),
+    "radius4": (cfg.S56_A_RADIUS[0], cfg.GK_SPEED),
+    "radius8": (cfg.S56_A_RADIUS[1], cfg.GK_SPEED),
+    "gkspeed4": (cfg.A_RADIUS, cfg.S56_GK_MAX_SPEED[0]),
+    "gkspeed7": (cfg.A_RADIUS, cfg.S56_GK_MAX_SPEED[1]),
+}
+
+
+def _summary_row(tag: str, res: CWResult) -> dict:
+    b, e, di = res.bootstrap, res.estimate, res.data_info
+    st = res.bootstrap.get("optimizer_stats") or {}
+    abn_point = int(res.point_optimizer_stats.get("abnormal_accepted", 0))
+    sf = b.get("s_w_at_c_fallback_ci", (np.nan, np.nan))
+    return {
+        "setting": tag, "radius_m": di["radius"], "gk_speed_mps": di["gk_speed"],
+        "v_shot_mps": di["v_shot"], "n_set": di["counts"]["set"], "n_mid": di["counts"]["mid"],
+        "mid_goals": di["counts"]["mid_goals"], "n_even": di["n_even"],
+        "goals_even": di["goals_even"], "n_matches_even": di["n_matches_even"],
+        "rho_set_m": di["rho_set"],
+        "joint_c": e["c"], "joint_s_w": e["s_w"], "joint_loglik": e["loglik"],
+        "c_boundary": res.c_boundary or "", "s_w_boundary": res.s_w_boundary or "",
+        "main_rule": res.main_rule, "c_main": res.c_main, "s_w_main": res.s_w_main,
+        "loglik_main": res.loglik_main, "loglik_w0": res.loglik_w0,
+        "c_ci_lo": b["c_ci"][0], "c_ci_hi": b["c_ci"][1],
+        "s_w_ci_lo": b["s_w_ci"][0], "s_w_ci_hi": b["s_w_ci"][1],
+        "s_w_at_c_fallback_ci_lo": sf[0], "s_w_at_c_fallback_ci_hi": sf[1],
+        "rho": b["rho"], "rho_interior": b["rho_interior"], "n_interior": b["n_interior"],
+        "c_lower_bound_share": b["c_lower_bound_share"],
+        "c_upper_bound_share": b["c_upper_bound_share"],
+        "s_w_lower_bound_share": b["s_w_lower_bound_share"],
+        "s_w_upper_bound_share": b["s_w_upper_bound_share"],
+        "abnormal_accepted_point": abn_point,
+        "abnormal_accepted_boot": int(st.get("abnormal_accepted", 0)),
+        "c_sens_lo": res.c_sensitivity[0], "c_sens_hi": res.c_sensitivity[1],
+        "c_sens_rule": res.c_sensitivity_rule, "n_boot": b["n_boot"],
+    }
+
+
+def _surface_table(grid: _Grid, L: np.ndarray, res: CWResult) -> pd.DataFrame:
+    """Profile log-likelihood over c (max over s_w) every 0.1 s, plus marked points."""
+    rows = []
+    best = float(L.max())
+    for c in np.round(np.arange(cfg.C_BOUNDS[0], cfg.C_BOUNDS[1] + 1e-9, 0.1), 10):
+        k = grid.c_index(c)
+        j = int(np.argmax(L[:, k]))
+        rows.append({"point": "profile", "c": float(c), "s_w": float(grid.s[j]),
+                     "loglik": float(L[j, k]), "delta_from_grid_max": float(L[j, k] - best)})
+    for name, c, s, ll in (("joint_mle", res.estimate["c"], res.estimate["s_w"], res.estimate["loglik"]),
+                           ("main", res.c_main, res.s_w_main, res.loglik_main)):
+        rows.append({"point": name, "c": c, "s_w": s, "loglik": ll, "delta_from_grid_max": ll - best})
+    rows.append({"point": "w0_reference", "c": np.nan, "s_w": np.nan, "loglik": res.loglik_w0,
+                 "delta_from_grid_max": res.loglik_w0 - best})
+    return pd.DataFrame(rows)
+
+
+def _figures(grid: _Grid, L: np.ndarray, res: CWResult, samples: dict, fig_dir: Path) -> list:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    D = L - L.max()
+    fig, ax = plt.subplots(figsize=(7.5, 5))
+    levels = [-50, -20, -10, -5, -3, -2, -1, -0.5, 0]
+    cs = ax.contourf(grid.c, grid.s, np.maximum(D, -50), levels=levels, cmap="viridis")
+    ax.contour(grid.c, grid.s, D, levels=[-1.92], colors="white", linewidths=1.2)
+    fig.colorbar(cs, ax=ax, label="log-likelihood minus grid max")
+    e = res.estimate
+    ax.plot(e["c"], e["s_w"], "r*", ms=14, label=f"joint MLE (c={e['c']:.2f}, s_w={e['s_w']:.3f})")
+    if res.main_rule == "c_fallback":
+        ax.axvline(cfg.C_FALLBACK, color="orange", ls="--", lw=1)
+        ax.plot(res.c_main, res.s_w_main, "o", color="orange", ms=9,
+                label=f"main: c=-0.7 fallback (s_w={res.s_w_main:.3f})")
+    ax.set_xlim(*cfg.C_BOUNDS)
+    ax.set_ylim(*cfg.SW_BOUNDS)
+    ax.set_xlabel("c (s)  [estimation range = plot frame]")
+    ax.set_ylabel("s_w (s)")
+    ax.set_title("E03: log-likelihood on M (even matches); white = -1.92 contour")
+    ax.legend(loc="upper right", fontsize=8)
+    fig.tight_layout()
+    p = fig_dir / "E03-loglik-surface.png"
+    fig.savefig(p, dpi=150)
+    plt.close(fig)
+    paths.append(p)
+
+    keys = [k for k in ("c", "s_w", "s_w_at_c_fallback") if k in samples]
+    fig, axes = plt.subplots(1, len(keys), figsize=(4.2 * len(keys), 3.6))
+    titles = {"c": "joint c", "s_w": "joint s_w", "s_w_at_c_fallback": "s_w at c = -0.7"}
+    for ax, k in zip(np.atleast_1d(axes), keys):
+        v = np.asarray(samples[k])
+        ax.hist(v, bins=40, color="steelblue")
+        lo, hi = np.percentile(v, BOOT_CI)
+        for x in (lo, hi):
+            ax.axvline(x, color="k", ls="--", lw=1)
+        ax.set_title(f"{titles[k]}  95%: [{lo:.3f}, {hi:.3f}]", fontsize=9)
+        ax.set_xlabel("seconds")
+    fig.suptitle(f"E03: match-level bootstrap ({len(samples['c'])} replicates)", fontsize=10)
+    fig.tight_layout()
+    p = fig_dir / "E03-bootstrap.png"
+    fig.savefig(p, dpi=150)
+    plt.close(fig)
+    paths.append(p)
+    return paths
+
+
+def run_s04(opts: CWOptions, out_dir: Path = MODELS_DIR, report_dir: Path = REPORT_DIR,
+            tags=tuple(S04_SETTINGS), n_boot: int | None = None) -> dict:
+    """Plan 4-4 main estimate and the S04 5-6 variants; saves models, tables, figures."""
+    import time
+
+    t0 = time.time()
+    comp = load_sb_components()
+    shots = common_filter(load_shots())
+    rows, timing, out = [], {}, {}
+    for tag in tags:
+        t = time.time()
+        radius, gk_speed = S04_SETTINGS[tag]
+        data, _ = build_cw_data(shots, comp, opts, radius=radius, gk_speed=gk_speed)
+        grid = _Grid(data)
+        res = estimate_cw(data, opts, n_boot, grid=grid)
+        timing[tag] = time.time() - t
+        res.data_info["elapsed_s"] = timing[tag]
+        samples = {k: np.asarray(v) for k, v in res.bootstrap["samples"].items()}
+        out[tag] = save_cw_result(res, out_dir, tag=tag)
+        rows.append(_summary_row(tag, res))
+        if tag == "main":
+            L = grid.surface()
+            np.savez(Path(out_dir) / "cw_main_surface.npz", c=grid.c, s_w=grid.s, loglik=L)
+            tab = Path(report_dir) / "tables"
+            tab.mkdir(parents=True, exist_ok=True)
+            _surface_table(grid, L, res).to_csv(tab / "E03-loglik-surface.csv", index=False)
+            out["figures"] = _figures(grid, L, res, samples, Path(report_dir) / "figures")
+        del grid
+    df = pd.DataFrame(rows)
+    tab = Path(report_dir) / "tables"
+    tab.mkdir(parents=True, exist_ok=True)
+    df.loc[df["setting"] == "main"].T.rename_axis("item").to_csv(tab / "E03-estimate.csv", header=["main"])
+    df.to_csv(tab / "E03-variants.csv", index=False)
+    timing["total_s"] = time.time() - t0
+    return {"summary": df, "paths": out, "timing": timing}
+
+
+if __name__ == "__main__":  # pragma: no cover
+    from .decided import cw_options
+
+    r = run_s04(cw_options())
+    pd.set_option("display.width", 250)
+    print(r["summary"].T.to_string())
+    print(json.dumps(r["timing"], indent=1))

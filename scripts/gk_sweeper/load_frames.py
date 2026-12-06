@@ -379,17 +379,35 @@ def rotate_vel(vx, vy, flag):
     return np.where(f, -vx, vx), np.where(f, -vy, vy)
 
 
-def nearest_frame(trk_period, trk_ts, period, ts) -> np.ndarray:
-    """Index of the tracking frame nearest in time within the same period (-1 if none)."""
+NEAREST_FRAME_TIES = (None, "earlier")  # G-67
+NEAREST_FRAME_TIE_TOL_S = 1e-6  # |dt_left - dt_right| below this is an exact midpoint (G-67)
+
+
+def nearest_frame(trk_period, trk_ts, period, ts, tie: str | None = None) -> np.ndarray:
+    """Index of the tracking frame nearest in time within the same period (-1 if none).
+
+    tie (G-67): None = legacy rule (strict '<': an exact midpoint goes to the later frame, but
+    floating-point error decides near-midpoints); 'earlier' = a midpoint within
+    NEAREST_FRAME_TIE_TOL_S goes to the previous frame (D-048, plan 5-2)."""
+    if tie not in NEAREST_FRAME_TIES:
+        raise ValueError(f"nearest_frame tie={tie!r} not in {NEAREST_FRAME_TIES}")
+    trk_period = np.asarray(trk_period)
+    trk_ts = np.asarray(trk_ts, dtype=np.float64)
+    period = np.asarray(period)
+    ts = np.asarray(ts, dtype=np.float64)
     out = np.full(len(ts), -1, dtype=np.int64)
     for p in np.unique(period):
         fr = np.where(trk_period == p)[0]
         if len(fr) == 0:
             continue
         tp = trk_ts[fr]
-        m = np.where(np.asarray(period) == p)[0]
-        j = np.clip(np.searchsorted(tp, np.asarray(ts)[m]), 1, len(tp) - 1)
-        left = np.asarray(ts)[m] - tp[j - 1] < tp[j] - np.asarray(ts)[m]
+        m = np.where(period == p)[0]
+        if len(tp) == 1:
+            out[m] = fr[0]
+            continue
+        j = np.clip(np.searchsorted(tp, ts[m]), 1, len(tp) - 1)
+        dl, dr = ts[m] - tp[j - 1], tp[j] - ts[m]
+        left = dl < dr if tie is None else dl <= dr + NEAREST_FRAME_TIE_TOL_S
         out[m] = fr[np.where(left, j - 1, j)]
     return out
 
@@ -399,7 +417,8 @@ EVENT_MISSING_OWNER = ("drop", "opponent_of_event_team")  # G-55
 
 def rotate_events(events: pd.DataFrame, md: MatchData, flip: dict, *,
                   missing_owner: str | None = None, sync_offsets: dict | None = None,
-                  fix_misassigned_period: bool | None = None) -> pd.DataFrame:
+                  fix_misassigned_period: bool | None = None,
+                  frame_tie: str | None = None) -> pd.DataFrame:
     """Rotate event coordinates with the rotation of the team NOT owning the ball in the
     nearest tracking frame (plan 3-2-3). Not used by the S02 pipeline (needed from S05/S08).
 
@@ -409,7 +428,9 @@ def rotate_events(events: pd.DataFrame, md: MatchData, flip: dict, *,
         frame nearest ts + offset_s (G-12 sync, same sign as the 5-2 search). Every
         (match, period) present in the events must have an entry.
       missing_owner: matched frame has no ball_owning_team -> 'drop' (NaN coordinates) or
-        'opponent_of_event_team' (defending team = 1 - event team; NaN if no event team)."""
+        'opponent_of_event_team' (defending team = 1 - event team; NaN if no event team).
+      frame_tie (G-67): 'earlier' = an event at the exact midpoint of two frames is matched to
+        the previous frame (D-048; decided.EVENTS['frame_tie'])."""
     if fix_misassigned_period is None:
         raise NotImplementedError("G-12b pending: rotate_events(fix_misassigned_period=...)")
     if sync_offsets is None:
@@ -418,6 +439,10 @@ def rotate_events(events: pd.DataFrame, md: MatchData, flip: dict, *,
         raise NotImplementedError("G-55 pending: rotate_events(missing_owner=...)")
     if missing_owner not in EVENT_MISSING_OWNER:
         raise ValueError(missing_owner)
+    if frame_tie is None:
+        raise NotImplementedError("G-67 pending: rotate_events(frame_tie=...)")
+    if frame_tie != "earlier":
+        raise ValueError(f"rotate_events frame_tie={frame_tie!r} (allowed: 'earlier')")
     ev = fix_event_periods(events, md.ev_periods, bool(fix_misassigned_period))
     per = ev["period"].to_numpy()
     off = np.zeros(len(ev))
@@ -427,7 +452,7 @@ def rotate_events(events: pd.DataFrame, md: MatchData, flip: dict, *,
             raise KeyError(f"sync_offsets has no entry for {key}")
         off[per == p] = float(sync_offsets[key])
     ev["sync_offset"] = off
-    k = nearest_frame(md.period, md.ts, per, ev["ts"].to_numpy() + off)
+    k = nearest_frame(md.period, md.ts, per, ev["ts"].to_numpy() + off, tie=frame_tie)
     own = np.where(k >= 0, md.own[np.maximum(k, 0)], -1)
     def_team = np.where(own >= 0, 1 - own, -1)
     ev["owner_missing"] = own < 0

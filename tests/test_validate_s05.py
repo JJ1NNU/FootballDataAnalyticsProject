@@ -12,7 +12,8 @@ from gk_sweeper import validate as V
 FOPTS = LF.FrameOptions(player_count_rule="literal", fix_misassigned_period=True)
 DECIDED = V.S05Options(s51_frames="filtered_alive_all_possession", s51_sign_rule="rotated_positive",
                        sync_reference="passer", sync_threshold_m=3.0, sync_fail_action="exclude_half",
-                       offset_tie_rule="min_abs", offset_apply_rule="always_best")
+                       offset_tie_rule="min_abs", offset_apply_rule="always_best",
+                       sync_frame_tie="earlier")
 FPS = 25.0
 N_HALF = 2500  # 100 s per half
 
@@ -227,7 +228,7 @@ def test_g12b_fix_uses_load_frames():
 
 
 @pytest.mark.parametrize("field", ["sync_reference", "sync_threshold_m", "sync_fail_action",
-                                   "offset_tie_rule", "offset_apply_rule"])
+                                   "offset_tie_rule", "offset_apply_rule", "sync_frame_tie"])
 def test_none_switch_raises_s52(field):
     md = _match()
     md.events = _events(md, TRUE_P, TRUE_B, "passer", n=10)
@@ -253,3 +254,29 @@ def test_offsets_json_round_trip(tmp_path):
     assert V.offsets_from_json(V.offsets_to_json(offs)) == offs
     p = V.save_s05_json(dict(offsets=offs, table=pd.DataFrame(dict(a=[1]))), tmp_path / "x.json")
     assert '"J03WMX_1": -0.48' in p.read_text()
+
+
+def test_s52_frame_tie_earlier_used():
+    """G-67: run_s52 matches midpoint events to the previous frame (sync_frame_tie='earlier')."""
+    md = _match()
+    t = 10.02  # midpoint of frames 10.00 and 10.04 (half 1)
+    k_prev = int(np.where((md.period == 1) & np.isclose(md.ts, 10.0))[0][0])
+    ev = pd.DataFrame([dict(type="PASS", period=p, ts=t, team=0, pid="P5",
+                            x_m=md.X[k_prev + (p - 1) * N_HALF, 5], y_m=md.Y[k_prev + (p - 1) * N_HALF, 5])
+                       for p in (1, 2)])
+    d, k, _ = V.event_distances(md, ev, 0.0, "passer", "earlier")
+    assert k.tolist() == [k_prev, k_prev + N_HALF] and np.allclose(d, 0.0)
+    md.events = ev
+    r = V.run_s52(md, FOPTS, dataclasses.replace(DECIDED, offset_apply_rule="search_if_exceeds",
+                                                 sync_threshold_m=3.5))
+    assert set(r["offsets"].values()) == {0.0} and np.allclose(r["table"]["median_at0"], 0.0)
+    with pytest.raises(ValueError):
+        V.require(dataclasses.replace(DECIDED, sync_frame_tie="later"), "sync_frame_tie")
+
+
+def test_decided_s05_values():
+    from gk_sweeper import decided as D
+    o = D.s05_options(sync_frame_tie=D.EVENTS["frame_tie"])
+    assert o.sync_reference == "passer" and o.sync_threshold_m == 3.5 and o.sync_fail_action == "stop"
+    assert o.s51_sign_rule == "both" and o.offset_tie_rule == "min_abs"
+    assert o.offset_apply_rule == "search_if_exceeds" and o.sync_frame_tie == "earlier"

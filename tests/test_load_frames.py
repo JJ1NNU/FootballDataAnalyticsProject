@@ -63,7 +63,8 @@ def test_rotate_events_follows_non_owner():
     ev = pd.DataFrame(dict(period=[1, 1], ts=[0.0, 1.0], x_m=[100.0, 100.0], y_m=[10.0, 10.0],
                            end_x_m=[np.nan, np.nan], end_y_m=[np.nan, np.nan], team=[1, 1]))
     md.own[:] = 1  # team 1 owns -> defending team 0 -> flipped
-    kw = dict(missing_owner="drop", sync_offsets={("SYN", 1): 0.0}, fix_misassigned_period=True)
+    kw = dict(missing_owner="drop", sync_offsets={("SYN", 1): 0.0}, fix_misassigned_period=True,
+              frame_tie="earlier")
     out = LF.rotate_events(ev, md, flip, **kw)
     assert np.allclose(out["x_rot"], 5.0) and np.allclose(out["y_rot"], -10.0)
 
@@ -75,7 +76,8 @@ def test_rotate_events_switches_offset_and_missing_owner():
     md.own[100:] = -1  # no owner from 4.0 s
     ev = pd.DataFrame(dict(period=[1, 1], ts=[3.0, 5.0], x_m=[100.0, 100.0], y_m=[10.0, 10.0],
                            end_x_m=[np.nan] * 2, end_y_m=[np.nan] * 2, team=[1, 1]))
-    base = dict(missing_owner="drop", sync_offsets={("SYN", 1): 0.0}, fix_misassigned_period=True)
+    base = dict(missing_owner="drop", sync_offsets={("SYN", 1): 0.0}, fix_misassigned_period=True,
+                frame_tie="earlier")
     for k in base:
         with pytest.raises(NotImplementedError):
             LF.rotate_events(ev, md, flip, **{**base, k: None})
@@ -88,6 +90,36 @@ def test_rotate_events_switches_offset_and_missing_owner():
     # +1.52 s offset moves the first event (3.0 s) into the ownerless part
     out = LF.rotate_events(ev, md, flip, **{**base, "sync_offsets": {("SYN", 1): 1.52}})
     assert out["trk_index"].iloc[0] == 113 and np.isnan(out["x_rot"].iloc[0])
+
+
+def test_nearest_frame_tie_rules():
+    """G-67 (D-048): an exact midpoint goes to the previous frame with tie='earlier'."""
+    per = np.r_[np.ones(5), np.full(5, 2)].astype(int)
+    ts = np.r_[np.arange(5), np.arange(5)] * 0.04
+    ev_t = [0.02, 0.021, 0.019, 0.06, 0.1, 0.02, -1.0, 9.0]
+    ev_p = [1, 1, 1, 1, 1, 2, 2, 2]
+    k = LF.nearest_frame(per, ts, ev_p, ev_t, tie="earlier")
+    assert k.tolist() == [0, 1, 0, 1, 2, 5, 5, 9]
+    # midpoint built by float arithmetic (offset grid + event ts) still resolves to 'earlier'
+    k = LF.nearest_frame(per, ts, [1, 1], [0.1 - 0.04 + 1e-12, 0.14 - 0.04 - 1e-12], tie="earlier")
+    assert k.tolist() == [1, 2]
+    # legacy rule (default) unchanged: strict '<' sends the exact 0.02 midpoint to the later frame
+    assert LF.nearest_frame(per, ts, [1], [0.02]).tolist() == [1]
+    assert LF.nearest_frame(per, ts, [3], [0.02]).tolist() == [-1]  # no frame in that period
+    with pytest.raises(ValueError):
+        LF.nearest_frame(per, ts, [1], [0.02], tie="later")
+
+
+def test_rotate_events_frame_tie_earlier():
+    md = _synthetic_match()
+    flip = {(0, 1): True, (1, 1): False}
+    ev = pd.DataFrame(dict(period=[1], ts=[0.02], x_m=[100.0], y_m=[10.0],
+                           end_x_m=[np.nan], end_y_m=[np.nan], team=[1]))
+    kw = dict(missing_owner="drop", sync_offsets={("SYN", 1): 0.0}, fix_misassigned_period=True)
+    out = LF.rotate_events(ev, md, flip, **kw, frame_tie="earlier")
+    assert out["trk_index"].iloc[0] == 0
+    with pytest.raises(ValueError):
+        LF.rotate_events(ev, md, flip, **kw, frame_tie="later")
 
 
 # --- goalkeepers, missing filter, dismissals -----------------------------------

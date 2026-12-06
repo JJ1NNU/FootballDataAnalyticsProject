@@ -1,0 +1,15 @@
+match_id,period,reference,n_events,n_unknown_player,n_ref_nan_at0,n_used_at0,n_used_at_best,n_negative_ts,max_abs_dt_at0,median_at0,best_offset,median_at_best,best_at_boundary,searched,offset_s,median_applied,threshold_m,pass,excluded
+J03WMX,1,passer,558,0,0,558,558,0,0.0200,2.7186,-0.4800,2.6682,False,False,0.0000,2.7186,3.5000,True,False
+J03WMX,2,passer,426,0,0,426,426,0,0.0200,2.5252,0.1600,2.5128,False,False,0.0000,2.5252,3.5000,True,False
+J03WN1,1,passer,428,0,0,428,428,0,0.0200,2.8059,1.5200,2.3228,False,False,0.0000,2.8059,3.5000,True,False
+J03WN1,2,passer,300,0,0,300,300,0,0.0200,2.1096,0.4800,1.8066,False,False,0.0000,2.1096,3.5000,True,False
+J03WPY,1,passer,524,0,0,524,524,0,0.0200,3.5382,-0.3600,3.3927,False,True,-0.3600,3.3927,3.5000,True,False
+J03WPY,2,passer,367,0,0,367,367,0,0.0200,3.2610,0.0000,3.2610,False,False,0.0000,3.2610,3.5000,True,False
+J03WOH,1,passer,392,0,0,392,392,0,0.0200,2.9460,0.4400,2.6350,False,False,0.0000,2.9460,3.5000,True,False
+J03WOH,2,passer,372,0,0,372,372,0,0.0200,4.3596,2.0000,3.0355,True,True,2.0000,3.0355,3.5000,True,False
+J03WQQ,1,passer,525,0,0,525,525,0,0.0200,3.0205,1.0400,2.5837,False,False,0.0000,3.0205,3.5000,True,False
+J03WQQ,2,passer,400,0,0,400,400,0,0.0200,2.8980,0.9200,2.6255,False,False,0.0000,2.8980,3.5000,True,False
+J03WOY,1,passer,424,0,0,424,424,0,0.0200,3.2444,1.6400,2.0727,False,False,0.0000,3.2444,3.5000,True,False
+J03WOY,2,passer,443,0,0,443,443,0,0.0200,2.6687,1.0000,2.1101,False,False,0.0000,2.6687,3.5000,True,False
+J03WR9,1,passer,481,0,0,481,481,0,0.0200,3.3849,0.9600,2.5916,False,False,0.0000,3.3849,3.5000,True,False
+J03WR9,2,passer,422,0,0,422,422,0,0.0200,2.9440,0.2000,2.8759,False,False,0.0000,2.9440,3.5000,True,False
