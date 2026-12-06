@@ -46,6 +46,7 @@ from .config import (
     PSHOT_LABEL_ACTIONS,
     PSHOT_SET_PIECE_PASS_TYPES,
     PSHOT_SKIP_ACTIONS,
+    REPO_ROOT,
     RAW_SB_EVENTS_DIR,
     RAW_SB_MATCHES_FILE,
     SB_MATCHES_CSV,
@@ -704,5 +705,220 @@ def fit_all(opts: SBOptions, receipts: pd.DataFrame | None = None) -> SBComponen
     return add_pshot(comp, receipts)
 
 
+# ---------------------------------------------------------------------------
+# S03 run: fit, cross-validate, save, report tables and figures (plan 4-3 -> E02)
+# ---------------------------------------------------------------------------
+PSHOT_N_RECEIPTS = 255_546  # S03 brief / R1 G-11: eligible 2015/16 EPL receipts
+REPORT_DIR = REPO_ROOT / "docs" / "gk-sweeper" / "report"
+DIST_TABLE_D = np.arange(10.0, 65.0 + 1e-9, 5.0)  # frontal points (d, 0), 10..65 m
+
+
+def check_counts(counts: dict, n_receipts: int) -> None:
+    """Stop if a sample size differs from the plan (S03 stop rule)."""
+    from . import config as cfg
+
+    expected = {
+        "common": cfg.XG_COMMON_N, "set": cfg.XG_SET_N, "set_goals": cfg.XG_SET_GOALS,
+        "empty": cfg.XG_EMPTY_N, "empty_goals": cfg.XG_EMPTY_GOALS, "mid": 4_647,
+    }
+    bad = {k: (counts[k], v) for k, v in expected.items() if counts[k] != v}
+    if n_receipts != PSHOT_N_RECEIPTS:
+        bad["receipts"] = (n_receipts, PSHOT_N_RECEIPTS)
+    if bad:
+        raise RuntimeError(f"sample size mismatch (observed, plan): {bad}")
+
+
+def _cv_base_rate(y, groups) -> pd.DataFrame:
+    """Reference row: training-fold mean as the prediction (same match folds)."""
+    y = np.asarray(y, dtype=float)
+    fold = cv_folds(np.asarray(groups), len(y))
+    p = np.empty(len(y))
+    for k in range(CV_FOLDS):
+        p[fold == k] = y[fold != k].mean()
+    per = np.array([_metrics(y[fold == k], p[fold == k]) for k in range(CV_FOLDS)])
+    ll, br = _metrics(y, p)
+    return pd.DataFrame([{
+        "name": "base_rate", "n": int(len(y)), "logloss_pooled": ll, "brier_pooled": br,
+        "logloss_fold_mean": per[:, 0].mean(), "logloss_fold_sd": per[:, 0].std(ddof=1),
+        "brier_fold_mean": per[:, 1].mean(), "brier_fold_sd": per[:, 1].std(ddof=1),
+    }])
+
+
+def _distance_table(comp: SBComponents) -> pd.DataFrame:
+    d = DIST_TABLE_D
+    z = np.zeros_like(d)
+    raw_set = _predict_gam(comp.xg_set_gam, (d, opening_angle(d, z)))
+    raw_ps = _predict_gam(comp.pshot_gam, (d, opening_angle(d, z)))
+    return pd.DataFrame({
+        "dist_m": d, "angle_deg": np.degrees(opening_angle(d, z)),
+        "xg_set": predict_xg_set(comp, d, z), "xg_set_model_raw": raw_set,
+        "xg_set_beyond_rho": d > comp.rho_set,
+        "xg_empty": predict_xg_empty(comp, d, z),
+        "xg_empty_model_raw": expit(comp.xg_empty_a + comp.xg_empty_b * d),
+        "xg_empty_beyond_rho": d > comp.rho_empty,
+        "p_shot": predict_pshot(comp, d, z), "p_shot_model_raw": raw_ps,
+        "p_shot_beyond_rho": d > comp.rho_pshot,
+    })
+
+
+def _figures(comp: SBComponents, lookup: dict, fig_dir: Path) -> list:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    # 1) frontal distance curves
+    d = np.linspace(0.5, 70.0, 400)
+    z = np.zeros_like(d)
+    raw = _predict_gam(comp.xg_set_gam, (d, opening_angle(d, z)))
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    ax.plot(d, predict_xg_set(comp, d, z), color="C0", lw=2, label="xG_set (GK in normal position)")
+    ax.plot(d[d > comp.rho_set], raw[d > comp.rho_set], color="C0", ls=":", lw=1,
+            label="xG_set GAM beyond rho_set (not used, set to 0)")
+    ax.plot(d, predict_xg_empty(comp, d, z), color="C3", lw=2, label="xG_empty (empty goal)")
+    ax.axvline(comp.rho_set, color="C0", ls="--", lw=1)
+    ax.axvline(comp.rho_empty, color="C3", ls="--", lw=1)
+    ax.text(comp.rho_set, 0.93, f" rho_set {comp.rho_set:.1f} m", color="C0", fontsize=8)
+    ax.text(comp.rho_empty, 0.85, f" rho_empty {comp.rho_empty:.1f} m", color="C3", fontsize=8,
+            ha="right")
+    ax.set_xlabel("distance to goal centre, straight in front (m)")
+    ax.set_ylabel("P(goal)")
+    ax.set_ylim(0, 1)
+    ax.set_xlim(0, 70)
+    ax.legend(fontsize=8, loc="upper right", bbox_to_anchor=(1.0, 0.8))
+    ax.set_title("E02: goal probability by distance (frontal)")
+    fig.tight_layout()
+    p = fig_dir / "E02-xg-distance.png"
+    fig.savefig(p, dpi=150)
+    plt.close(fig)
+    paths.append(p)
+
+    # 2) / 3) pitch maps on the OBSO cell grid (goal at x = 0)
+    xc, yc = lookup["x_centers"], lookup["y_centers"]
+    ext = (0.0, PITCH_LENGTH, -34.0, 34.0)
+    for key, rho, name, title in (
+        ("p_shot", comp.rho_pshot, "E02-pshot-map.png", "E02: p_shot (receiver shoots)"),
+        ("xg_set", comp.rho_set, "E02-xgset-map.png", "E02: xG_set (0 beyond rho_set)"),
+    ):
+        v = np.asarray(lookup[key], dtype=float)
+        fig, ax = plt.subplots(figsize=(8, 4.6))
+        vm = np.ma.masked_where(v <= 0, v)
+        cmap = matplotlib.colormaps["viridis"].copy()
+        cmap.set_bad("0.82")
+        im = ax.imshow(vm.T, origin="lower", extent=ext, aspect="equal", cmap=cmap,
+                       norm=matplotlib.colors.LogNorm(vmin=max(vm.min(), 1e-4), vmax=vm.max()))
+        th = np.linspace(-np.pi / 2, np.pi / 2, 300)
+        ax.plot(rho * np.cos(th), rho * np.sin(th), color="w", ls="--", lw=1.2)
+        ax.text(min(rho, 100.0), 30, f"rho {rho:.1f} m", color="k", fontsize=8, ha="right")
+        ax.plot([0, 0], [-GOAL_POST_Y, GOAL_POST_Y], color="r", lw=3)
+        ax.axvline(PITCH_HALF_X, color="w", lw=0.6)
+        ax.set_xlim(0, PITCH_LENGTH)
+        ax.set_ylim(-34, 34)
+        ax.set_xlabel("x from defended goal line (m)")
+        ax.set_ylabel("y (m)")
+        ax.set_title(title + "; grey = 0")
+        fig.colorbar(im, ax=ax, shrink=0.8, label=key + " (log scale)")
+        fig.tight_layout()
+        p = fig_dir / name
+        fig.savefig(p, dpi=150)
+        plt.close(fig)
+        paths.append(p)
+    return paths
+
+
+def run_s03(opts: SBOptions, out_dir: Path = MODELS_DIR, report_dir: Path = REPORT_DIR,
+            receipts: pd.DataFrame | None = None) -> dict:
+    """S03 end to end. G-10 undecided -> no reverse lookup (include_reverse=False)."""
+    import time
+
+    t0 = time.time()
+    timing = {}
+    shots = split_samples(common_filter(load_shots()))
+    counts = sample_counts(shots)
+    if receipts is None:
+        receipts, rst = build_receipts([opts.require("pshot_label_rule")])
+    else:
+        rst = {}
+    timing["data_s"] = time.time() - t0
+    check_counts(counts, len(receipts))
+
+    t = time.time()
+    comp = fit_xg_components(opts, shots)
+    comp = add_pshot(comp, receipts)
+    comp.info["receipt_counts"] = rst
+    comp.info["seed"] = SEED
+    for nm, g in (("xg_set", comp.xg_set_gam), ("p_shot", comp.pshot_gam)):
+        comp.info[f"{nm}_gam"] = {
+            "edof": float(g.statistics_["edof"]), "n_iter": int(len(g.logs_["diffs"])),
+            "lam": [float(np.ravel(v)[0]) for v in g.lam], "n_splines": [int(t.n_splines) for t in g.terms if hasattr(t, "n_splines")],
+        }
+    timing["fit_s"] = time.time() - t
+
+    t = time.time()
+    em = shots.loc[shots["is_empty"]]
+    st = shots.loc[shots["is_set"]]
+    rule = opts.require("pshot_label_rule")
+    cv = pd.concat([
+        pd.concat([cv_xg_set(opts, shots), _cv_base_rate(st["goal"], st["match_id"])])
+        .assign(component="xg_set"),
+        pd.concat([cv_xg_empty(opts, shots), _cv_base_rate(em["goal"], em["match_id"])])
+        .assign(component="xg_empty"),
+        pd.concat([cv_pshot(opts, receipts),
+                   _cv_base_rate(receipts[f"y_{rule}"], receipts["match_id"])])
+        .assign(component="p_shot"),
+    ], ignore_index=True)
+    cv = cv[["component"] + [c for c in cv.columns if c != "component"]]
+    comp.info["cv"] = cv.to_dict(orient="records")
+    timing["cv_s"] = time.time() - t
+
+    paths = save_components(comp, out_dir, include_reverse=False)
+    lookup = build_lookup(comp, include_reverse=False)
+
+    tab = Path(report_dir) / "tables"
+    tab.mkdir(parents=True, exist_ok=True)
+    mid = shots.loc[shots["is_mid"]]
+    tri, gd = mid["gk_in_triangle"], mid["gk_goal_dist"]
+    samples = pd.DataFrame([
+        ("common", "xG common filter", counts["common"], int(shots["goal"].sum()), 51_899),
+        ("set", "GK in triangle and GK-G <= 6 m", counts["set"], counts["set_goals"], 46_825),
+        ("empty", "GK outside triangle and GK-G >= 10 m", counts["empty"], counts["empty_goals"], 427),
+        ("mid", "M = common - set - empty", counts["mid"], counts["mid_goals"], 4_647),
+        ("mid_tri_6_10", "M: in triangle, 6 < GK-G < 10 m", int((tri & (gd > 6) & (gd < 10)).sum()),
+         int(mid.loc[tri & (gd > 6) & (gd < 10), "goal"].sum()), 2_474),
+        ("mid_out_lt10", "M: outside triangle, GK-G < 10 m", int((~tri & (gd < 10)).sum()),
+         int(mid.loc[~tri & (gd < 10), "goal"].sum()), 1_606),
+        ("mid_tri_ge10", "M: in triangle, GK-G >= 10 m", int((tri & (gd >= 10)).sum()),
+         int(mid.loc[tri & (gd >= 10), "goal"].sum()), 567),
+        ("pshot_receipts", "EPL 2015/16 successful receipts, non-set-piece pass", len(receipts),
+         int(receipts[f"y_{rule}"].sum()), PSHOT_N_RECEIPTS),
+    ], columns=["sample", "definition", "n", "positives", "plan_n"])
+    samples["match"] = samples["n"] == samples["plan_n"]
+    samples.to_csv(tab / "E02-samples.csv", index=False)
+    cv.to_csv(tab / "E02-cv.csv", index=False)
+    _distance_table(comp).to_csv(tab / "E02-distance.csv", index=False)
+    pd.DataFrame([
+        ("xg_set", comp.rho_set, "set shots", counts["set"], 34.0),
+        ("xg_empty", comp.rho_empty, "empty-goal shots", counts["empty"], 65.0),
+        ("p_shot", comp.rho_pshot, "all eligible receipts", len(receipts), 99.7),
+    ], columns=["term", "rho_m", "sample", "n", "plan_approx_m"]).to_csv(tab / "E02-rho.csv", index=False)
+    if rst:
+        lab = receipts[f"reason_{rule}"].value_counts().rename_axis("reason").reset_index()
+        lab.to_csv(tab / "E02-pshot-labels.csv", index=False)
+
+    figs = _figures(comp, lookup, Path(report_dir) / "figures")
+    timing["total_s"] = time.time() - t0
+    comp.info["timing"] = timing
+    with open(paths["options"], "w") as fh:
+        json.dump({"options": asdict(comp.options), "info": comp.info}, fh, indent=1, default=str)
+    return {"comp": comp, "paths": paths, "figures": figs, "cv": cv, "counts": counts,
+            "timing": timing}
+
+
 if __name__ == "__main__":  # pragma: no cover
-    warnings.warn("Run fit_all(SBOptions(...)) after the S03 switches are decided.")
+    from .decided import sb_options
+
+    res = run_s03(sb_options())
+    print(json.dumps({"counts": res["counts"], "timing": res["timing"]}, indent=1))
+    print(res["cv"].to_string())
