@@ -29,10 +29,13 @@ from scipy.signal import savgol_filter
 
 from gk_sweeper import config as C
 
-CODE_VERSION = 2
+CODE_VERSION = 3
 CACHE_DIR = C.REPO_ROOT / "data" / "cache" / "gk_sweeper"
 RAW_CACHE_DIR = CACHE_DIR / "raw"
 FRAMES_OUT_DIR = C.DERIVED_DIR / "frames"
+PLAYERS_OUT_DIR = C.DERIVED_DIR / "players"
+# G-06 discussion material (R1 follow-up question 1 (a)): attackers within +-0.5 m of the line
+OFFSIDE_BORDERLINE_M = 0.5
 DISMISSAL_CARDS = ("RED", "SECOND_YELLOW")  # G-01 (red_card_adjusted)
 
 
@@ -628,6 +631,44 @@ def near_line_attackers(att_x, carrier_pos, def_x_all, def_x_field, ball_x, rule
     raise ValueError(rule)
 
 
+def near_line_variants(att_x, carrier_pos, def_x_all, def_x_field, ball_x) -> dict:
+    """All G-06 variants as columns (discussion material; no variant is chosen here).
+
+    line42 = plan 4-2 offside line with the observed GK; onside42 = x >= line42 - 0.2;
+    band = x <= L + 5. Carrier = att_x[carrier_pos] (-1: none).
+      n_near42_excl  (a) onside42 & band, carrier excluded (= 'plan42_excl_carrier')
+      n_near42_incl  (b) onside42 & band, carrier counted under the same condition
+      carrier_near42 (c) the carrier itself meets onside42 & band  ((b) = (a) + (c))
+      carrier_in_band    the carrier meets band only (carrier exempt from offside, D-034 reading)
+      n_offside_border      (d) non-carrier attackers with |x - line42| <= 0.5 m
+      n_offside_border_thr  (d') non-carrier attackers with |x - (line42 - 0.2)| <= 0.5 m
+      n_nearL_incl   (e) x >= L & band, carrier included (= 'L_incl_carrier')
+      n_nearL_excl       x >= L & band, carrier excluded"""
+    att_x = np.asarray(att_x, dtype=np.float64)
+    L = float(np.min(def_x_field))
+    line = offside_line_42(def_x_all, ball_x)
+    band = att_x <= L + C.NEAR_LINE_MARGIN
+    on42 = att_x >= line - C.OFFSIDE_TOLERANCE
+    onL = att_x >= L
+    nc = np.ones(len(att_x), bool)
+    if carrier_pos >= 0:
+        nc[carrier_pos] = False
+    has_c = carrier_pos >= 0
+    c_near = bool(has_c and on42[carrier_pos] and band[carrier_pos])
+    return dict(
+        line42=line,
+        n_near42_excl=int((on42 & band & nc).sum()),
+        n_near42_incl=int((on42 & band).sum()),
+        carrier_near42=c_near,
+        carrier_in_band=bool(has_c and band[carrier_pos]),
+        n_offside_border=int(((np.abs(att_x - line) <= OFFSIDE_BORDERLINE_M) & nc).sum()),
+        n_offside_border_thr=int(
+            ((np.abs(att_x - (line - C.OFFSIDE_TOLERANCE)) <= OFFSIDE_BORDERLINE_M) & nc).sum()),
+        n_nearL_incl=int((onL & band).sum()),
+        n_nearL_excl=int((onL & band & nc).sum()),
+    )
+
+
 def depth_and_lateral(gx, gy, bx, by):
     """d_obs = projection of GK on the G->B line; lateral = signed perpendicular offset
     (positive = counter-clockwise side of G->B). G = (0, 0)."""
@@ -651,7 +692,8 @@ def build_frames(md: MatchData, opts: FrameOptions):
     flick = require(opts, "flicker_no_prev")
     require(opts, "window_anchor")
     pool = require(opts, "carrier_pool")
-    nl_rule = require(opts, "near_line_def")
+    # G-06 undecided -> n_near_line is NaN; the variants are stored as separate columns
+    nl_rule = None if opts.near_line_def is None else require(opts, "near_line_def")
     seq_break = require(opts, "seq_break_on_missing")
     team_src = require(opts, "attacking_team_source")
     chain = require(opts, "flicker_chain_rule")
@@ -768,8 +810,10 @@ def build_frames(md: MatchData, opts: FrameOptions):
         c = int(carrier[i])
         L = float(Xr[i, dfield].min())
         dpress = np.hypot(Xr[i, dfield] - Xr[i, c], Yr[i, dfield] - Yr[i, c]).min()
-        nl = near_line_attackers(Xr[i, aj], int(np.where(aj == c)[0][0]) if c in aj else -1,
-                                 Xr[i, dm], Xr[i, dfield], BXr[i], nl_rule)
+        cpos = int(np.where(aj == c)[0][0]) if c in aj else -1
+        nl = (np.nan if nl_rule is None else
+              near_line_attackers(Xr[i, aj], cpos, Xr[i, dm], Xr[i, dfield], BXr[i], nl_rule))
+        nlv = near_line_variants(Xr[i, aj], cpos, Xr[i, dm], Xr[i, dfield], BXr[i])
         d_obs, lat = depth_and_lateral(Xr[i, g], Yr[i, g], BXr[i], BYr[i])
         rows.append(dict(
             frame_uid=f"{md.mid}_{int(md.period[i])}_{int(md.frame_id[i])}", match_id=md.mid,
@@ -780,7 +824,8 @@ def build_frames(md: MatchData, opts: FrameOptions):
             gk_pid=str(md.pids[g]), gk_x=float(Xr[i, g]), gk_y=float(Yr[i, g]),
             gk_vx=float(VXr[i, g]), gk_vy=float(VYr[i, g]),
             ball_x=float(BXr[i]), ball_y=float(BYr[i]), B=float(bdist[i]),
-            L=L, pressure=int(dpress <= C.PRESSURE_RADIUS), n_near_line=nl,
+            L=L, pressure=int(dpress <= C.PRESSURE_RADIUS), press_dist=float(dpress),
+            n_near_line=nl, **nlv,
             d_obs=float(d_obs), lateral=float(lat),
             n_def=int(dm.sum()), n_att=int(am.sum()),
         ))
@@ -806,10 +851,13 @@ def build_frames(md: MatchData, opts: FrameOptions):
 
 def process_match(mid: str, opts: FrameOptions, out_dir: Path = FRAMES_OUT_DIR,
                   raw_dir: Path = C.RAW_IDSSE_DIR, cache_dir: Path = RAW_CACHE_DIR,
-                  force: bool = False) -> dict:
-    """Build and save one match; skip if outputs exist for the same options (resumable)."""
+                  force: bool = False, players_dir: Path | None = None) -> dict:
+    """Build and save one match; skip if outputs exist for the same options (resumable).
+    Frames + report go to out_dir, the player arrays to players_dir (default: out_dir)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    players_dir = out_dir if players_dir is None else Path(players_dir)
+    players_dir.mkdir(parents=True, exist_ok=True)
     rep_f = out_dir / f"{mid}_report.json"
     if not force and rep_f.exists():
         old = json.loads(rep_f.read_text())
@@ -819,7 +867,7 @@ def process_match(mid: str, opts: FrameOptions, out_dir: Path = FRAMES_OUT_DIR,
     md = load_match(mid, raw_dir, cache_dir)
     frames, arrays, rep = build_frames(md, opts)
     frames.to_parquet(out_dir / f"{mid}_frames.parquet", index=False)
-    np.savez_compressed(out_dir / f"{mid}_players.npz", **arrays)
+    np.savez_compressed(players_dir / f"{mid}_players.npz", **arrays)
     rep["seconds"] = round(time.time() - t0, 1)
     rep_f.write_text(json.dumps(rep, ensure_ascii=False, indent=1, default=str))
     return rep
@@ -836,11 +884,17 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("mids", nargs="*", default=list(C.IDSSE_MATCH_IDS))
     ap.add_argument("--out-dir", default=str(FRAMES_OUT_DIR))
+    ap.add_argument("--players-dir", default=str(PLAYERS_OUT_DIR))
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
-    opts = FrameOptions()  # all switches undecided until the user decides (raises)
+    from gk_sweeper.decided import frame_options
+    opts = frame_options()  # user decisions (decided.py); G-06 stays None (variants stored)
     for m in args.mids:
-        print(json.dumps(process_match(m, opts, Path(args.out_dir), force=args.force)["funnel"]))
+        rep = process_match(m, opts, Path(args.out_dir), force=args.force,
+                            players_dir=Path(args.players_dir))
+        print(m, json.dumps(rep["funnel"]), flush=True)
+        gc.collect()
+    combine(Path(args.out_dir), args.mids)
 
 
 if __name__ == "__main__":

@@ -331,11 +331,10 @@ def depth_max(ball_xy) -> float:
 
 
 def depth_grid(ball_xy, step: int = cfg.DEPTH_GRID_STEP) -> np.ndarray:
-    """D = {1, 3, ..., d_top}, d_top = largest odd number <= d_max (step 2)."""
-    if step == 4:
-        raise NotImplementedError("G-22 pending")
-    if step != 2:
-        raise ValueError("depth step must be 2 (4 pending G-22)")
+    """D = {1, 3, ..., d_top}, d_top = largest odd number <= d_max (step 2).
+    Step 4 (only if 4-7 triggers it): D = {1, 5, 9, ...} <= d_max (G-22 (a), D-047)."""
+    if step not in (2, 4):
+        raise ValueError("depth step must be 2 or 4 (G-22)")
     d_max = depth_max(ball_xy)
     if d_max < cfg.DEPTH_GRID_START:
         return np.zeros(0)

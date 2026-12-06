@@ -263,9 +263,41 @@ def test_offside_line_and_near_line_definitions():
     assert LF.near_line_attackers(att, 2, def_all, def_field, 60.0, "L_incl_carrier") == 2  # 21.0, 24.9
 
 
+def test_near_line_variants():
+    def_all = np.array([3.0, 20.0, 22.0, 25.0])  # GK + 3 field: L = 20, line42 = 20
+    def_field = def_all[1:]
+    att = np.array([19.9, 19.7, 21.0, 24.9, 26.0, 40.0, 19.4])
+    v = LF.near_line_variants(att, 2, def_all, def_field, 60.0)  # carrier at 21.0
+    assert v["line42"] == 20.0
+    assert v["n_near42_excl"] == LF.near_line_attackers(att, 2, def_all, def_field, 60.0,
+                                                        "plan42_excl_carrier") == 2  # 19.9, 24.9
+    assert v["carrier_near42"] and v["carrier_in_band"] and v["n_near42_incl"] == 3
+    assert v["n_near42_incl"] == v["n_near42_excl"] + int(v["carrier_near42"])
+    # |x - 20| <= 0.5 (non-carrier): 19.9, 19.7 ; |x - 19.8| <= 0.5: 19.9, 19.7, 19.4
+    assert v["n_offside_border"] == 2 and v["n_offside_border_thr"] == 3
+    assert v["n_nearL_incl"] == LF.near_line_attackers(att, 2, def_all, def_field, 60.0,
+                                                       "L_incl_carrier") == 2
+    assert v["n_nearL_excl"] == 1
+    # carrier behind the 4-2 line (offside position): in band, not near42; no carrier
+    v2 = LF.near_line_variants(att, 6, def_all, def_field, 60.0)
+    assert not v2["carrier_near42"] and v2["carrier_in_band"] and v2["n_near42_incl"] == 3
+    v3 = LF.near_line_variants(att, -1, def_all, def_field, 60.0)
+    assert not v3["carrier_in_band"] and v3["n_near42_excl"] == v3["n_near42_incl"] == 3
+
+
+def test_near_line_def_none_gives_nan_and_variants():
+    frames, _, _ = LF.build_frames(_synthetic_match(), dataclasses.replace(DECIDED, near_line_def=None))
+    assert frames["n_near_line"].isna().all()
+    for col in ("line42", "n_near42_excl", "n_near42_incl", "carrier_near42", "carrier_in_band",
+                "n_offside_border", "n_offside_border_thr", "n_nearL_incl", "n_nearL_excl"):
+        assert col in frames
+    ref, _, _ = LF.build_frames(_synthetic_match(), DECIDED)
+    assert (ref["n_near_line"] == frames["n_near42_excl"]).all()
+
+
 # --- switches -----------------------------------------------------------------------
 @pytest.mark.parametrize("name", [f.name for f in dataclasses.fields(LF.FrameOptions)
-                                  if f.name != "fix_misassigned_period"])
+                                  if f.name not in ("fix_misassigned_period", "near_line_def")])
 def test_none_switch_raises(name):
     md = _synthetic_match()
     opts = dataclasses.replace(DECIDED, **{name: None})

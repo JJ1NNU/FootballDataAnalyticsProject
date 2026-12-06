@@ -339,8 +339,8 @@ def test_other_pending_switches_raise(frames):
     kw = dict(BASE_SW, laurie_shortcuts=False)
     with pytest.raises(NotImplementedError, match="NEW-1"):  # G-45
         ot.counterfactual_curve(frames[0], ps, xs, xe, **SCORE, **kw)
-    with pytest.raises(NotImplementedError, match="G-22"):
-        ot.counterfactual_curve(frames[0], ps, xs, xe, **SCORE, step=4, **BASE_SW)
+    with pytest.raises(ValueError, match="G-22"):  # step 4 is decided (D-047), others invalid
+        ot.counterfactual_curve(frames[0], ps, xs, xe, **SCORE, step=3, **BASE_SW)
     fast = obso.PPCFParams(cfg.PPCF_SIGMA_T, cfg.PPCF_LAMBDA_ATT, cfg.PPCF_KAPPA_DEF,
                            ball_speed=20.0)
     with pytest.raises(NotImplementedError, match="G-32"):

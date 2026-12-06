@@ -154,7 +154,9 @@ def curves_table(frames, results, variant_names=()):
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Counterfactual GK curves (obso_torch), chunked and resumable.")
     p.add_argument("--frames-dir", required=True, type=Path,
-                   help="directory with <mid>_frames.parquet and <mid>_players.npz (S02)")
+                   help="directory with <mid>_frames.parquet (S02)")
+    p.add_argument("--players-dir", type=Path, default=None,
+                   help="directory with <mid>_players.npz (S02; default: --frames-dir)")
     p.add_argument("--matches", nargs="*", default=None, help="match ids (default: all found)")
     p.add_argument("--lookup", required=True, type=Path, help="sb_lookup.npz (S03)")
     p.add_argument("--sb-components", type=Path, default=None,
@@ -188,7 +190,7 @@ def _opt(v):
     return None if v is None else _BOOL.get(v, v)
 
 
-def _load_frames(frames_dir: Path, matches):
+def _load_frames(frames_dir: Path, matches, players_dir: Path | None = None):
     from .obso_torch import load_match_frames
 
     if matches is None:
@@ -198,7 +200,7 @@ def _load_frames(frames_dir: Path, matches):
     frames = []
     for mid in matches:
         frames += load_match_frames(frames_dir / f"{mid}_frames.parquet",
-                                    frames_dir / f"{mid}_players.npz")
+                                    (players_dir or frames_dir) / f"{mid}_players.npz")
     return frames, list(matches)
 
 
@@ -251,7 +253,8 @@ def run(args) -> dict:
         opt_file.write_text(json.dumps(options, indent=1))
 
     params = obso.SPEARMAN_PARAMS if args.params == "spearman" else obso.LAURIE_PARAMS
-    frames, matches = _load_frames(Path(args.frames_dir), args.matches)
+    frames, matches = _load_frames(Path(args.frames_dir), args.matches,
+                                   None if args.players_dir is None else Path(args.players_dir))
     uids = [f.meta["frame_uid"] for f in frames]
     mine = shard_indices(uids, k, n)
     chunks = [mine[i:i + args.chunk_size] for i in range(0, mine.size, args.chunk_size)]

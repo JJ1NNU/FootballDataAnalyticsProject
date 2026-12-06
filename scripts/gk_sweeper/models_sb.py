@@ -11,9 +11,9 @@ runs on an undecided setting.
     switch             question  values
     gam_smoothing      G-07      'default' | 'gridsearch'
     xg_empty_fit       G-08      'unpenalized' | 'sklearn_l2'
-    xg_set_extrap      G-09      'clip_distance' | 'ray_intersection'
+    xg_set_extrap      G-09      'clip_distance' | 'ray_intersection' | 'zero_beyond_rho' (D-042)
     pshot_rho_sample   G-44      'all_receipts' | 'attacking_half'
-    pshot_extrap       G-48      'clip_distance' | 'ray_intersection'
+    pshot_extrap       G-48      'clip_distance' | 'ray_intersection' | 'zero_beyond_rho' (D-042)
     reverse_rules      G-10      'joint_xg_only'
     pshot_label_rule   G-11      'a' | 'b'
 
@@ -79,9 +79,9 @@ PROB_CLIP = 1e-15  # numerical guard for log loss only
 _ALLOWED = {
     "gam_smoothing": ("default", "gridsearch"),
     "xg_empty_fit": ("unpenalized", "sklearn_l2"),
-    "xg_set_extrap": ("clip_distance", "ray_intersection"),
+    "xg_set_extrap": ("clip_distance", "ray_intersection", "zero_beyond_rho"),
     "pshot_rho_sample": ("all_receipts", "attacking_half"),
-    "pshot_extrap": ("clip_distance", "ray_intersection"),
+    "pshot_extrap": ("clip_distance", "ray_intersection", "zero_beyond_rho"),
     "reverse_rules": ("joint_xg_only",),
     "pshot_label_rule": ("a", "b"),
 }
@@ -465,7 +465,8 @@ def _gam_features(x, y, rho: float, rule: str):
 
     'clip_distance': dist -> min(dist, rho), angle of the actual point.
     'ray_intersection': beyond rho, use the point rho * r / |r| (dist rho, its angle).
-    Both are continuous at |r| = rho.
+    'zero_beyond_rho': the actual point (the caller sets the value to 0 beyond rho, D-042).
+    Inside rho all rules give the actual point; the first two are continuous at |r| = rho.
     """
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
@@ -476,9 +477,18 @@ def _gam_features(x, y, rho: float, rule: str):
     elif rule == "ray_intersection":
         scale = np.where(out, rho / np.where(d > 0, d, 1.0), 1.0)
         ang = opening_angle(x * scale, y * scale)
+    elif rule == "zero_beyond_rho":
+        return d, opening_angle(x, y)
     else:
         raise NotImplementedError(f"extrapolation rule {rule!r}")
     return np.minimum(d, rho), ang
+
+
+def _zero_beyond(p, x, y, rho: float, rule: str) -> np.ndarray:
+    """D-042 'zero_beyond_rho': value 0 where |r - G| > rho; other rules unchanged."""
+    if rule != "zero_beyond_rho":
+        return p
+    return np.where(goal_distance(x, y) > rho, 0.0, p)
 
 
 def _predict_gam(gam, feats) -> np.ndarray:
@@ -496,13 +506,16 @@ def _check_variant(opts: SBOptions, variant: str) -> None:
 
 
 def predict_xg_set(comp: SBComponents, x, y, variant: str = "main") -> np.ndarray:
-    """xG_set(r). main: beyond rho_set fixed at the boundary value (G-09 rule).
+    """xG_set(r). main: beyond rho_set per the G-09 rule (D-042: 0, 'zero_beyond_rho').
     reverse (G-10 'joint_xg_only'): beyond rho_set -> 0."""
     opts = comp.options
     _check_variant(opts, variant)
     rule = opts.require("xg_set_extrap")
+    if variant == "reverse" and rule == "zero_beyond_rho":
+        # G-10 reverse of the D-042 main rule is not defined (pending confirmation)
+        raise NotImplementedError("G-10 pending: reverse xG_set under 'zero_beyond_rho' (D-042 conflict)")
     feats = _gam_features(x, y, comp.rho_set, rule)
-    p = _predict_gam(comp.xg_set_gam, feats)
+    p = _zero_beyond(_predict_gam(comp.xg_set_gam, feats), x, y, comp.rho_set, rule)
     if variant == "reverse":
         p = np.where(goal_distance(x, y) > comp.rho_set, 0.0, p)
     return p
@@ -526,7 +539,8 @@ def predict_pshot(comp: SBComponents, x, y, variant: str = "main") -> np.ndarray
     if comp.pshot_gam is None:
         raise RuntimeError("p_shot model not fitted (call add_pshot).")
     rule = opts.require("pshot_extrap")
-    return _predict_gam(comp.pshot_gam, _gam_features(x, y, comp.rho_pshot, rule))
+    p = _predict_gam(comp.pshot_gam, _gam_features(x, y, comp.rho_pshot, rule))
+    return _zero_beyond(p, x, y, comp.rho_pshot, rule)
 
 
 # ---------------------------------------------------------------------------

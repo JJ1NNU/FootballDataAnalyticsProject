@@ -19,6 +19,9 @@ Undecided choices are switches whose default None raises NotImplementedError:
                               'lt' -> t_frame <= t_event <  t_frame + 3 s.
   b_tie_rule (NEW): rule when several b share the maximum log-likelihood exactly;
                     'smallest_b' or 'fallback_if_tied' (0.25 if it is among the tied).
+  event_count_rule (G-63): what "30 SHOT events" counts: 'frames' = frames with y = 1,
+                    'unique_shots' = distinct SHOT events matched to any frame (D-048: (b)).
+                    The likelihood itself is always per frame.
   sync_offsets / fix_misassigned_period (G-12, G-12b, G-55): same format as
                     load_frames.rotate_events.
 Nothing is run on real data here; results are not written until S02-S05 are decided.
@@ -45,6 +48,7 @@ from .obso import return_failure_prob, t_available
 SHOT_EVENT_TYPE = "SHOT"  # kloppy EventType.SHOT value, as stored by load_frames.extract_raw
 SHOT_WINDOW_BOUNDARY = ("le", "lt")  # NEW
 B_TIE_RULES = ("smallest_b", "fallback_if_tied")  # NEW
+EVENT_COUNT_RULES = ("frames", "unique_shots")  # G-63
 STATUS_SELECTED = "selected"
 STATUS_UNCHECKABLE = "점검 불가"  # plan 4-4 wording
 
@@ -102,7 +106,8 @@ def label_shot_outcome(frames: pd.DataFrame, events_trk: pd.DataFrame, trk_perio
     events_trk: output of events_tracking_clock (columns type, period, t_trk, pid).
     trk_period, trk_ts, seq_id_full: all tracking frames of the match and the possession
       sequence id of each (-1 = none), from the same S02 pipeline as the frames.
-    Returns a copy of frames with columns y (0/1) and shot_dt (s to the first matching SHOT).
+    Returns a copy of frames with columns y (0/1), shot_dt (s to the first matching SHOT) and
+    shot_keys (';'-joined '<match_id>|<events_trk index>' of every matched SHOT; '' if none).
     """
     boundary = _require(shot_window_boundary, "shot_window_boundary", "NEW", SHOT_WINDOW_BOUNDARY)
     trk_period = np.asarray(trk_period)
@@ -113,6 +118,8 @@ def label_shot_outcome(frames: pd.DataFrame, events_trk: pd.DataFrame, trk_perio
     out = frames.copy()
     y = np.zeros(len(out), dtype=np.int64)
     dt_first = np.full(len(out), np.nan)
+    keys = np.full(len(out), "", dtype=object)
+    mids = out["match_id"].astype(str).to_numpy() if "match_id" in out else np.full(len(out), "")
 
     sh = events_trk[events_trk["type"] == SHOT_EVENT_TYPE]
     sh = sh[sh["pid"].notna()]
@@ -122,6 +129,7 @@ def label_shot_outcome(frames: pd.DataFrame, events_trk: pd.DataFrame, trk_perio
         k = nearest_frame(trk_period, trk_ts, sp, st)
         sseq = np.where(k >= 0, seq_id_full[np.maximum(k, 0)], -1)
         spid = sh["pid"].astype(str).to_numpy()
+        sidx = np.asarray(sh.index)
         fp = out["period"].to_numpy()
         ft = out["timestamp"].to_numpy(float)
         fs = out["seq_id"].to_numpy()
@@ -132,14 +140,28 @@ def label_shot_outcome(frames: pd.DataFrame, events_trk: pd.DataFrame, trk_perio
             if m.any():
                 y[i] = 1
                 dt_first[i] = float((st[m] - ft[i]).min())
+                keys[i] = ";".join(f"{mids[i]}|{k_}" for k_ in sidx[m])
     out["y"] = y
     out["shot_dt"] = dt_first
+    out["shot_keys"] = keys
     return out
 
 
-def count_shot_events(labelled: pd.DataFrame) -> int:
-    """Number of SHOT 'events' = frames with y = 1 (the binomial outcome count, plan 4-4)."""
-    return int(np.asarray(labelled["y"]).sum())
+def count_shot_events(labelled: pd.DataFrame, rule: str | None = None) -> int:
+    """Number of SHOT 'events' for the 30-count rule (G-63): 'frames' = frames with y = 1,
+    'unique_shots' = distinct SHOT events in the shot_keys column."""
+    rule = _require(rule, "event_count_rule", "G-63", EVENT_COUNT_RULES)
+    if rule == "frames":
+        return int(np.asarray(labelled["y"]).sum())
+    return len(unique_shot_keys(labelled["shot_keys"]))
+
+
+def unique_shot_keys(shot_keys) -> set:
+    out = set()
+    for k in shot_keys:
+        if isinstance(k, str) and k:
+            out.update(k.split(";"))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +240,7 @@ class BFit:
 @dataclass
 class BSelectResult:
     n_frames: int
-    n_events: int
+    n_events: int  # per event_count_rule (G-63)
     n_w_ge_threshold: int
     checkable: bool
     status: str
@@ -240,11 +262,15 @@ def _apply_tie_rule(tied: list, rule: str) -> float:
 
 
 def select_b(y, p_shot, w, *, b_tie_rule: str | None = None,
+             event_count_rule: str | None = None, shot_keys=None,
              candidates=cfg.B_CANDIDATES, switches: dict | None = None,
              inputs: dict | None = None) -> BSelectResult:
     """Fit a for every b, compare binomial log-likelihoods, apply the 30-count rule (plan 4-4).
 
-    The tie switch is only consulted when the maximum is shared exactly."""
+    The SHOT count for the 30 rule follows event_count_rule (G-63); 'unique_shots' needs
+    shot_keys (label_shot_outcome column). The tie switch is only consulted when the maximum
+    is shared exactly."""
+    count_rule = _require(event_count_rule, "event_count_rule", "G-63", EVENT_COUNT_RULES)
     y = np.asarray(y, dtype=np.float64)
     p_shot = np.asarray(p_shot, dtype=np.float64)
     w = np.asarray(w, dtype=np.float64)
@@ -252,7 +278,12 @@ def select_b(y, p_shot, w, *, b_tie_rule: str | None = None,
         raise ValueError("y, p_shot and w must have the same shape")
     if not set(np.unique(y)).issubset({0.0, 1.0}):
         raise ValueError("y must be 0/1")
-    n_ev = int(y.sum())
+    if count_rule == "frames":
+        n_ev = int(y.sum())
+    else:
+        if shot_keys is None or len(shot_keys) != y.size:
+            raise ValueError("event_count_rule='unique_shots' needs shot_keys (one per frame)")
+        n_ev = len(unique_shot_keys(shot_keys))
     n_w = int(np.sum(w >= cfg.B_W_THRESHOLD))  # "w >= 0.5" (plan 4-4)
     checkable = (n_ev >= cfg.B_MIN_COUNT) and (n_w >= cfg.B_MIN_COUNT)
     notes = []
@@ -290,6 +321,7 @@ def select_b(y, p_shot, w, *, b_tie_rule: str | None = None,
 
     sw = dict(switches or {})
     sw["b_tie_rule"] = b_tie_rule
+    sw["event_count_rule"] = event_count_rule
     return BSelectResult(
         n_frames=int(y.size), n_events=n_ev, n_w_ge_threshold=n_w, checkable=checkable,
         status=status, b_main=b_main, fits=fits, tied_b=tied, loglik_gap_best_second=gap,
@@ -299,7 +331,8 @@ def select_b(y, p_shot, w, *, b_tie_rule: str | None = None,
 
 def run_b_selection(labelled_frames: pd.DataFrame, pshot_model: PShotModel, c: float | None,
                     s_w: float | None, *, b_tie_rule: str | None = None,
-                    shot_window_boundary: str | None = None) -> BSelectResult:
+                    shot_window_boundary: str | None = None,
+                    event_count_rule: str | None = None) -> BSelectResult:
     """End-to-end on labelled frames (output of label_shot_outcome, all matches concatenated).
 
     Uses the rotated observed positions ball_x, ball_y, gk_x, gk_y of the frames table."""
@@ -312,7 +345,8 @@ def run_b_selection(labelled_frames: pd.DataFrame, pshot_model: PShotModel, c: f
     w = w_observed(gxy, bxy, c, s_w)
     ps = pshot_at_ball(pshot_model, bxy[:, 0], bxy[:, 1])
     return select_b(
-        f["y"].to_numpy(), ps, w, b_tie_rule=b_tie_rule,
+        f["y"].to_numpy(), ps, w, b_tie_rule=b_tie_rule, event_count_rule=event_count_rule,
+        shot_keys=f["shot_keys"].to_numpy() if "shot_keys" in f else None,
         switches={"shot_window_boundary": shot_window_boundary},
         inputs={"c": float(c), "s_w": float(s_w), "v_shot": cfg.V_SHOT, "tau": cfg.TAU_CARRIER,
                 "n_matches": int(f["match_id"].nunique()) if "match_id" in f else None,

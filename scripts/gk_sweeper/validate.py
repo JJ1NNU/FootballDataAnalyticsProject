@@ -52,6 +52,7 @@ class S05Options:
     #   'rotated_positive' = rotated GK x median and gap median are > 0 in every half of the team;
     #   'raw_side_swap'    = raw GK side (median X > 52.5) swaps between halves and the two
     #                        teams are on opposite sides in each half.
+    #   'both'             = both checks must pass (G-64 (a), D-048).
     s51_sign_rule: str | None = None
     # G-12: 5-2 reference point: event start vs 'ball' or 'passer' (event player) position.
     sync_reference: str | None = None
@@ -68,7 +69,7 @@ class S05Options:
 
 _ALLOWED = {
     "s51_frames": ("filtered_alive_all_possession",),
-    "s51_sign_rule": ("rotated_positive", "raw_side_swap"),
+    "s51_sign_rule": ("rotated_positive", "raw_side_swap", "both"),
     "sync_reference": ("ball", "passer"),
     "sync_fail_action": ("stop", "exclude_half"),
     "offset_tie_rule": ("min_abs",),
@@ -169,6 +170,8 @@ def s51_sign_ok(tab: pd.DataFrame, rule: str) -> pd.Series:
         swap = side.groupby(tab["team"]).transform(lambda s: s.nunique() == len(s))
         opp = side.groupby(tab["period"]).transform(lambda s: s.nunique() == len(s))
         return swap & opp
+    if rule == "both":  # G-64 (a), D-048
+        return s51_sign_ok(tab, "rotated_positive") & s51_sign_ok(tab, "raw_side_swap")
     raise ValueError(rule)
 
 

@@ -175,6 +175,23 @@ def test_extrapolation_rules_values():
         m.predict_xg_set(stub_comp("ray_intersection"), 20.0, 5.0))
 
 
+def test_zero_beyond_rho_rule():
+    """D-042 main rule: xG_set and p_shot are 0 beyond their rho, raw model inside."""
+    c = stub_comp("zero_beyond_rho")
+    raw = stub_comp("clip_distance")
+    for rho, f in [(c.rho_set, m.predict_xg_set), (c.rho_pshot, m.predict_pshot)]:
+        th = np.linspace(-1.5, 1.5, 31)
+        xi, yi = (rho - 1e-3) * np.cos(th), (rho - 1e-3) * np.sin(th)
+        np.testing.assert_allclose(f(c, xi, yi), f(raw, xi, yi))
+        xo, yo = (rho + 1e-3) * np.cos(th), (rho + 1e-3) * np.sin(th)
+        np.testing.assert_array_equal(f(c, xo, yo), 0.0)
+    assert m.predict_xg_set(c, 20.0, 5.0) == pytest.approx(
+        expit(1 - 0.1 * np.hypot(20.0, 5.0) + 2 * m.opening_angle(20.0, 5.0)))
+    assert m.predict_pshot(c, 60.0, 0.0) == 0.0 and m.predict_pshot(c, 40.0, 0.0) > 0
+    with pytest.raises(NotImplementedError):  # G-10 reverse still pending under D-042
+        m.predict_xg_set(c, 40.0, 0.0, "reverse")
+
+
 def test_xg_empty_and_reverse_rules():
     c = stub_comp("ray_intersection")
     assert m.predict_xg_empty(c, 70.0, 0.0) == 0.0

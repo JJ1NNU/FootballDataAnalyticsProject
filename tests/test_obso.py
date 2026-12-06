@@ -107,8 +107,10 @@ def test_depth_grid():
     g = obso.depth_grid((23.0, 30.0))  # |B| = 37.8 -> d_max 29.8 -> 29
     assert g[-1] == 29 and g[0] == 1
     assert obso.depth_grid((100.0, 0.0))[-1] == 59
-    with pytest.raises(NotImplementedError, match="G-22"):
-        obso.depth_grid((50.0, 0.0), step=4)
+    # G-22 (a), D-047: 4 m grid starts at 1; |B| = 40 -> d_max 32 -> 1, 5, ..., 29
+    assert obso.depth_grid((40.0, 0.0), step=4).tolist() == [1, 5, 9, 13, 17, 21, 25, 29]
+    with pytest.raises(ValueError, match="G-22"):
+        obso.depth_grid((50.0, 0.0), step=3)
 
 
 # ---------------------------------------------------------------------------

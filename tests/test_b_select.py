@@ -23,7 +23,7 @@ def _synthetic(b_true, a_true=-0.4, n=60_000, seed=SEED):
 @pytest.mark.parametrize("b_true", cfg.B_CANDIDATES)
 def test_recovers_true_b(b_true):
     y, ps, w = _synthetic(b_true)
-    res = bs.select_b(y, ps, w, b_tie_rule="smallest_b")
+    res = bs.select_b(y, ps, w, b_tie_rule="smallest_b", event_count_rule="frames")
     assert res.checkable and res.status == bs.STATUS_SELECTED
     assert res.b_main == b_true
     assert res.loglik_gap_best_second > 0
@@ -34,7 +34,7 @@ def test_recovers_true_b(b_true):
 def test_intercept_absorbs_league_shift():
     a_true = -0.9
     y, ps, w = _synthetic(0.25, a_true=a_true, n=200_000)
-    res = bs.select_b(y, ps, w, b_tie_rule="smallest_b")
+    res = bs.select_b(y, ps, w, b_tie_rule="smallest_b", event_count_rule="frames")
     fit = [f for f in res.fits if f.b == 0.25][0]
     assert abs(fit.a - a_true) < 0.05
     assert abs(fit.score_at_a) < 1e-6
@@ -56,22 +56,22 @@ def test_rule_30_events():
     idx = np.where(y == 1)[0]
     y2 = y.copy()
     y2[idx[cfg.B_MIN_COUNT - 1:]] = 0  # 29 events
-    res = bs.select_b(y2, ps, w)
+    res = bs.select_b(y2, ps, w, event_count_rule="frames")
     assert not res.checkable and res.status == bs.STATUS_UNCHECKABLE
     assert res.b_main == cfg.B_FALLBACK and res.n_events == 29
     y2[idx[cfg.B_MIN_COUNT - 1]] = 1  # exactly 30 -> checkable
-    assert bs.select_b(y2, ps, w, b_tie_rule="smallest_b").checkable
+    assert bs.select_b(y2, ps, w, b_tie_rule="smallest_b", event_count_rule="frames").checkable
 
 
 def test_rule_30_w_frames():
     y, ps, w = _synthetic(0.5, n=5000)
     w2 = np.minimum(w, 0.49)
     w2[:29] = 0.5  # 29 frames with w >= 0.5 (boundary counts)
-    res = bs.select_b(y, ps, w2)
+    res = bs.select_b(y, ps, w2, event_count_rule="frames")
     assert res.n_w_ge_threshold == 29 and not res.checkable
     assert res.b_main == cfg.B_FALLBACK and res.status == bs.STATUS_UNCHECKABLE
     w2[29] = 0.5
-    assert bs.select_b(y, ps, w2, b_tie_rule="smallest_b").n_w_ge_threshold == 30
+    assert bs.select_b(y, ps, w2, b_tie_rule="smallest_b", event_count_rule="frames").n_w_ge_threshold == 30
 
 
 def test_tie_switch(monkeypatch):
@@ -81,13 +81,13 @@ def test_tie_switch(monkeypatch):
     ps = rng.uniform(0.02, 0.1, n)
     y = (rng.uniform(size=n) < ps).astype(int)
     w0 = np.zeros(n)
-    res = bs.select_b(y, ps, w0)  # n_w = 0 -> uncheckable, tie rule not consulted
+    res = bs.select_b(y, ps, w0, event_count_rule="frames")  # n_w = 0 -> uncheckable, tie rule not consulted
     assert res.status == bs.STATUS_UNCHECKABLE and len(res.tied_b) == 3
     monkeypatch.setattr(cfg, "B_MIN_COUNT", 0)  # make the tie reach the selection step
     with pytest.raises(NotImplementedError):
-        bs.select_b(y, ps, w0)
-    assert bs.select_b(y, ps, w0, b_tie_rule="smallest_b").b_main == 0.0
-    assert bs.select_b(y, ps, w0, b_tie_rule="fallback_if_tied").b_main == 0.25
+        bs.select_b(y, ps, w0, event_count_rule="frames")
+    assert bs.select_b(y, ps, w0, b_tie_rule="smallest_b", event_count_rule="frames").b_main == 0.0
+    assert bs.select_b(y, ps, w0, b_tie_rule="fallback_if_tied", event_count_rule="frames").b_main == 0.25
 
 
 # ---------------------------------------------------------------------------
@@ -171,7 +171,29 @@ def test_run_b_selection_switches():
 
 def test_save_roundtrip(tmp_path):
     y, ps, w = _synthetic(0.0, n=5000)
-    res = bs.select_b(y, ps, w, b_tie_rule="smallest_b")
+    res = bs.select_b(y, ps, w, b_tie_rule="smallest_b", event_count_rule="frames")
     p = bs.save_b_result(res, out_dir=tmp_path, tag="test")
     d = bs.load_b_result(p)
     assert d["b_main"] == res.b_main and len(d["fits"]) == 3
+
+
+def test_event_count_rule_unique_shots():
+    """G-63 (b): one SHOT matched to several frames counts once for the 30 rule."""
+    frames, per, ts, seq = _match_fixture()
+    frames = pd.concat([frames, frames.iloc[[0]].assign(timestamp=11.0)], ignore_index=True)
+    ev = _events([("SHOT", 1, 12.0, "A")])
+    out = bs.label_shot_outcome(frames, ev, per, ts, seq, shot_window_boundary="le")
+    assert out["y"].tolist() == [1, 0, 0, 1]
+    assert out["shot_keys"].tolist() == ["M|0", "", "", "M|0"]
+    assert bs.count_shot_events(out, "frames") == 2
+    assert bs.count_shot_events(out, "unique_shots") == 1
+    with pytest.raises(NotImplementedError):
+        bs.count_shot_events(out)
+    y, ps, w = _synthetic(0.5, n=5000)
+    keys = np.where(y == 1, "M|0", "")  # every event frame matched to the same SHOT
+    res = bs.select_b(y, ps, w, event_count_rule="unique_shots", shot_keys=keys)
+    assert res.n_events == 1 and not res.checkable and res.b_main == cfg.B_FALLBACK
+    with pytest.raises(NotImplementedError):
+        bs.select_b(y, ps, w)
+    with pytest.raises(ValueError):
+        bs.select_b(y, ps, w, event_count_rule="unique_shots")

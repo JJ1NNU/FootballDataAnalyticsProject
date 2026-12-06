@@ -115,6 +115,17 @@ def test_s51_sign_raw_side_swap():
     assert _s51(bad, "rotated_positive")[lambda d: d.team == 0]["sign_ok"].all()
 
 
+def test_s51_sign_both():
+    """G-64 (a): 'both' passes only when both readings pass."""
+    assert _s51(_match(), "both")["sign_ok"].all()
+    bad = _match(gk0=(10.0, 10.0), line0=(25.0, 25.0))
+    bad.X[:, 1:11] = np.where(bad.period[:, None] == 1, 25.0 + 3.0 * np.arange(10), bad.X[:, 1:11])
+    assert not _s51(bad, "both")[lambda d: d.team == 0]["sign_ok"].any()  # raw swap fails
+    md = _match(line0=(80.0, 25.0))
+    md.X[md.period == 2, 1] = 5.0
+    assert not _s51(md, "both")[lambda d: d.team == 0]["sign_ok"].any()  # rotated sign fails
+
+
 def test_s51_empty_half_is_reported_and_fails():
     md = _match()
     gk = LF.identify_goalkeepers(md.team_of, md.positions, md.starting)
