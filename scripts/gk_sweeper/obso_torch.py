@@ -9,7 +9,8 @@ split between processes by the caller (``run_counterfactual --shard``).
 Vectorisation: a batch of frames is expanded into "evaluations" (frame, GK slot), where
 the slots are the depth grid D plus the d_obs evaluation. Arrival times of the 21 other
 players are computed once per frame and shared by all slots (plan 4-7 cache); only the
-GK column and the offside set (counterfactual GK included, plan 4-2) are per slot. The
+GK column and the offside set (counterfactual GK included, plan 4-2) are per slot; the
+onside masks are computed on the host in FP64 with obso.onside_mask. The
 PPCF integration loops over time steps and is vectorised over (evaluation, cell) rows;
 finished rows are frozen (zero update) and periodically compacted away, which is the
 same per-cell stopping rule as the reference. LaurieOnTracking shortcuts (G-17 True) are
@@ -223,6 +224,7 @@ class _HostPrep:
     out_v: np.ndarray
     carrier: int
     models: dict            # name -> (M,) float64
+    onside: np.ndarray | None = None  # (S, Na) bool, obso.onside_mask per slot (FP64)
 
 
 def _check_finite(xy, v, label):
@@ -245,7 +247,8 @@ def _eval_models(models: dict, k, cells, ball, bidx, at_ball):
 
 
 def _host_prep(frame: Frame, k: int, models: dict, params: PPCFParams, start_mode: str,
-               at_ball: bool, dobs_mode: str, step: int, cells) -> _HostPrep:
+               at_ball: bool, dobs_mode: str, step: int, cells,
+               exempt: bool | None = None) -> _HostPrep:
     depths = obso.depth_grid(frame.ball_xy, step)
     label = f"(frame {frame.meta.get('frame_id', '?')})"
     ball = np.asarray(frame.ball_xy, dtype=np.float64)
@@ -277,11 +280,22 @@ def _host_prep(frame: Frame, k: int, models: dict, params: PPCFParams, start_mod
         slot_v.append(def_v[g].copy())
     out = np.ones(def_xy.shape[0], dtype=bool)
     out[g] = False
-    return _HostPrep(depths, d_max, d_obs, d_obs_clip, np.array(slot_xy).reshape(-1, 2),
+    slot_xy = np.array(slot_xy).reshape(-1, 2)
+    att_xy = np.asarray(frame.att_xy, np.float64).reshape(-1, 2)
+    onside = None
+    if exempt is not None:
+        # Offside (plan 4-2) in FP64 on the host with the reference function: the slot GK
+        # replaces the observed GK in the defending positions, as in obso.evaluate_gk_state.
+        onside = np.empty((slot_xy.shape[0], att_xy.shape[0]), dtype=bool)
+        for j, gxy in enumerate(slot_xy):
+            dxy = def_xy.copy()
+            dxy[g] = gxy
+            onside[j] = obso.onside_mask(att_xy, dxy, ball, int(frame.carrier_index),
+                                         exempt_ball_carrier=exempt)
+    return _HostPrep(depths, d_max, d_obs, d_obs_clip, slot_xy,
                      np.array(slot_v).reshape(-1, 2), ball, bidx, r_eval, n_steps,
-                     np.asarray(frame.att_xy, np.float64).reshape(-1, 2),
-                     np.asarray(frame.att_v, np.float64).reshape(-1, 2),
-                     def_xy[out], def_v[out], int(frame.carrier_index), mv)
+                     att_xy, np.asarray(frame.att_v, np.float64).reshape(-1, 2),
+                     def_xy[out], def_v[out], int(frame.carrier_index), mv, onside)
 
 
 def _pad(arrs, n, fill=0.0):
@@ -525,14 +539,16 @@ def _run_batch(preps: list, frames_idx: list, params: PPCFParams, sw: dict, sk: 
     tti_out = torch.where(out_p[:, None, :], tti(out_xy, out_v), _INF)  # (F, M, No)
     tti_gk = tti(gk_xy[:, None, :], gk_v[:, None, :])[..., 0]           # (E, M)
 
-    # Offside (plan 4-2): line = min(2nd smallest defending x incl. the slot GK, ball x, 52.5).
-    def_x = torch.cat([gk_xy[:, 0:1], torch.where(out_p, out_xy[..., 0], _INF)[fe]], dim=1)
-    second = torch.sort(def_x, dim=1).values[:, 1]
-    line = torch.clamp(torch.minimum(second, ball[fe, 0]), max=cfg.PITCH_HALF_X)
-    keep = (att_xy[fe, :, 0] >= line[:, None] - cfg.OFFSIDE_TOLERANCE) & att_p[fe]
-    if sk["exempt"]:
-        carrier = torch.as_tensor([p.carrier for p in preps], device=dev)
-        keep[torch.arange(E, device=dev), carrier[fe]] = True
+    # Offside (plan 4-2): onside masks computed on the host in FP64 by obso.onside_mask
+    # (line = min(2nd smallest defending x incl. the slot GK, ball x, 52.5)), padded.
+    if any(p.onside is None for p in preps):
+        raise ValueError("_host_prep must be called with exempt=... for the batch path")
+    keep_np = np.zeros((E, na), dtype=bool)
+    pos = 0
+    for p in preps:
+        keep_np[pos:pos + p.onside.shape[0], :p.onside.shape[1]] = p.onside
+        pos += p.onside.shape[0]
+    keep = torch.as_tensor(keep_np, device=dev) & att_p[fe]
     n_offside = (att_p[fe] & ~keep).sum(dim=1)
 
     lam = _defender_lambdas(cx, cy, params, no, F32)  # (M, Nd)
@@ -638,7 +654,7 @@ def counterfactual_curves(frames: Sequence[Frame], p_shot, xg_set, xg_empty, *,
         for lo in range(0, len(frames), batch_size):
             idx = list(range(lo, min(lo + batch_size, len(frames))))
             preps = [_host_prep(frames[k], k, models, params, start, ball_cell_eval_at_B,
-                                dobs_mode, step, cells) for k in idx]
+                                dobs_mode, step, cells, exempt=sk["exempt"]) for k in idx]
             var_models = {}
             for name, ov in var:
                 mo = {n: ov[n] for n in _MODEL_KEYS if n in ov}

@@ -13,7 +13,7 @@ from . import config as cfg
 # load_frames.FrameOptions (plan 3-2)
 FRAME = {
     "player_count_rule": "red_card_adjusted",  # D-027 (G-01)
-    "sg_polyorder": 1,  # D-028 (G-02; deriv 1, mode 'interp' fixed in load_frames)
+    "sg_polyorder": cfg.SG_POLYORDER,  # D-028 (G-02): 1; deriv 1, mode 'interp' fixed in load_frames
     "speed_clip": "magnitude",  # D-028 (G-02, cap on the speed)
     "fix_misassigned_period": True,  # D-032 (G-12b)
 }

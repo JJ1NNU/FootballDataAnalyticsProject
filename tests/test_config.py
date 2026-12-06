@@ -14,6 +14,7 @@ EXPECTED = {
     "PLAYERS_PER_TEAM": 11,
     "SG_WINDOW": 7,
     "SG_DERIV": 1,
+    "SG_POLYORDER": 1,  # D-028
     "MIN_SEGMENT_FRAMES": 7,
     "SPEED_CAP": 12.0,
     "FLICKER_MAX_FRAMES": 5,
@@ -127,7 +128,6 @@ def test_idsse_matches():
 
 def test_tbd_values_are_unset():
     # Values not given by the plan must stay unset until a user decision.
-    assert C.SG_POLYORDER is None
     assert C.EXTRAP_FLAG_B_BINS is None and C.EXTRAP_FLAG_L_BINS is None
 
 

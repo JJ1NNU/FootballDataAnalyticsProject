@@ -52,7 +52,7 @@ GK_POSITION_NAME = "Goalkeeper"  # plan 3-2-2 (metadata starting_position)
 PLAYERS_PER_TEAM = 11  # plan 3-2-2
 SG_WINDOW = 7  # plan 3-2-4 (Savitzky-Golay window, frames)
 SG_DERIV = 1  # plan 3-2-4 ("1차" read as first derivative)
-SG_POLYORDER = None  # TBD (question pending): plan says "창 7, 1차"; polyorder unclear
+SG_POLYORDER = 1  # plan 3-2-4, D-028 (G-02)
 MIN_SEGMENT_FRAMES = 7  # plan 3-2-4 (segments shorter than 7 frames unused)
 SPEED_CAP = 12.0  # plan 3-2-4 (m/s, clip)
 
