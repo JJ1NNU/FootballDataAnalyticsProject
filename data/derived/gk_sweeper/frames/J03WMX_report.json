@@ -1,0 +1,87 @@
+{
+ "mid": "J03WMX",
+ "options": {
+  "player_count_rule": "red_card_adjusted",
+  "sg_polyorder": 1,
+  "speed_clip": "magnitude",
+  "flicker_no_prev": "merge_next",
+  "window_anchor": "timestamp",
+  "carrier_pool": "attacking",
+  "near_line_def": null,
+  "fix_misassigned_period": true,
+  "flicker_chain_rule": "per_run",
+  "seq_wait_boundary": "ge",
+  "ball_out_of_pitch": "drop",
+  "seq_break_on_missing": false,
+  "attacking_team_source": "sequence"
+ },
+ "code_version": 3,
+ "gk_pids": {
+  "0": "DFL-OBJ-0002HE",
+  "1": "DFL-OBJ-0002DR"
+ },
+ "dismissals": [],
+ "gk_median_x": {
+  "0_1": [
+   90.78000247478485,
+   90.56999891996384
+  ],
+  "0_2": [
+   16.160000413656235,
+   15.169999971985817
+  ],
+  "1_1": [
+   12.980000227689743,
+   13.910000547766685
+  ],
+  "1_2": [
+   94.33999925851822,
+   93.37000250816345
+  ]
+ },
+ "flip": {
+  "0_1": true,
+  "0_2": false,
+  "1_1": false,
+  "1_2": true
+ },
+ "velocity": {
+  "segments": 2266,
+  "short_segments": 0,
+  "short_segment_frames": 0,
+  "capped": 0,
+  "alive_runs": 103,
+  "short_alive_runs": 0,
+  "short_alive_run_frames": 0
+ },
+ "n_sequences_total": 491,
+ "funnel": {
+  "total": 145967,
+  "not_alive": 60598,
+  "gk_missing": 0,
+  "player_count_mismatch": 0,
+  "pass_step1": 85369,
+  "seq_unassigned": 0,
+  "seq_warmup_lt2s": 20854,
+  "no_attacker_within_2m": 25501,
+  "of_which_ball_missing": 0,
+  "carrier_is_defender": 0,
+  "ball_out_of_pitch_dropped": 37,
+  "ball_out_of_pitch_clipped": 0,
+  "ball_goal_lt30": 2077,
+  "not_first_in_window": 34612,
+  "selected": 2288
+ },
+ "count_hist_alive": {
+  "0": {
+   "11": 85369
+  },
+  "1": {
+   "11": 85369
+  }
+ },
+ "ball_clipped_selected": 0,
+ "n_sequences_selected": 267,
+ "velocity_nan_selected_gk": 0,
+ "seconds": 3.9
+}
