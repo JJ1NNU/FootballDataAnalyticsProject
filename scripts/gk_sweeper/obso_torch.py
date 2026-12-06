@@ -15,6 +15,11 @@ finished rows are frozen (zero update) and periodically compacted away, which is
 same per-cell stopping rule as the reference. LaurieOnTracking shortcuts (G-17 True) are
 implemented with masks.
 
+FP64 exception (plan 8, D-041): rows (evaluation, cell) whose shortcut test, ttc mask or
+convergence test (1 - (att + def) > 0.01) came within 1e-5 of its threshold during the
+FP32 integration are recomputed in FP64 (inputs rebuilt from the FP64 host arrays, same
+_ppcf_rows code) and overwrite the FP32 control; their count is reported per evaluation.
+
 Bookkeeping that is not arithmetic on the OBSO terms stays in FP64 numpy on the host:
 depth grid, GK slot positions, model evaluation (callables are numpy functions) and the
 integer number of time steps per cell (``ceil((t_stop - t0) / dt)``, an np.arange length
@@ -292,28 +297,45 @@ def _pad(arrs, n, fill=0.0):
 # PPCF integration on rows
 # ---------------------------------------------------------------------------
 def _ppcf_rows(t_ball, n_steps, ta, ma, td, md, ld, params: PPCFParams, laurie: bool,
-               start_mode: str, overflow: str, compact_frac: float = 0.75):
+               start_mode: str, overflow: str, compact_frac: float = 0.75,
+               margin: float = cfg.FP64_RECOMPUTE_MARGIN):
     """Rows = (evaluation, cell). ta/td: (R, N) arrival times (inf = absent/offside),
     ma/md: (R, N) bool masks, ld: (R, Nd) defender lambdas. Returns p_att, p_def (R,)
-    FP32 and not_converged (R,) bool, following obso.ppcf_from_tti cell by cell."""
+    in the dtype of ``ta``, not_converged (R,) bool and near (R,) bool, following
+    obso.ppcf_from_tti cell by cell.
+
+    near (D-041): the row came within ``margin`` of a yes/no decision threshold, i.e.
+    the shortcut tests (defence / attack wins by ttc), a player's ttc mask, or the
+    convergence test 1 - (att + def) > 1 - 0.99 at any evaluated step. Those rows are
+    recomputed in FP64 by the caller; the arithmetic here is dtype-agnostic so the FP64
+    pass runs this same code."""
     dev = ta.device
+    dtype = ta.dtype
     R, Na = ta.shape
     dt = params.dt
     tol = params.converge_tol
     kcoef = math.pi / math.sqrt(3.0) / params.sigma_t
-    p_att = torch.zeros(R, dtype=F32, device=dev)
-    p_def = torch.zeros(R, dtype=F32, device=dev)
+    p_att = torch.zeros(R, dtype=dtype, device=dev)
+    p_def = torch.zeros(R, dtype=dtype, device=dev)
     not_conv = torch.zeros(R, dtype=torch.bool, device=dev)
+    near = torch.zeros(R, dtype=torch.bool, device=dev)
     if laurie:
-        tmin_a = ta.amin(dim=1) if Na else torch.full((R,), _INF, dtype=F32, device=dev)
+        tmin_a = ta.amin(dim=1) if Na else torch.full((R,), _INF, dtype=dtype, device=dev)
         tmin_d = td.amin(dim=1)
-        def_wins = (tmin_a - torch.maximum(t_ball, tmin_d)) >= params.ttc_def
-        att_wins = (~def_wins) & ((tmin_d - torch.maximum(t_ball, tmin_a)) >= params.ttc_att)
+        gap_d = (tmin_a - torch.maximum(t_ball, tmin_d)) - params.ttc_def
+        gap_a = (tmin_d - torch.maximum(t_ball, tmin_a)) - params.ttc_att
+        def_wins = gap_d >= 0
+        att_wins = (~def_wins) & (gap_a >= 0)
+        near |= (torch.abs(gap_d) <= margin) | (torch.abs(gap_a) <= margin)
         p_def[def_wins] = 1.0
         p_att[att_wins] = 1.0
         todo = ~(def_wins | att_wins)
-        ma = ma & ((ta - tmin_a[:, None]) < params.ttc_att)
-        md = md & ((td - tmin_d[:, None]) < params.ttc_def)
+        gap_ma = (ta - tmin_a[:, None]) - params.ttc_att
+        gap_md = (td - tmin_d[:, None]) - params.ttc_def
+        near |= todo & (((torch.abs(gap_ma) <= margin) & ma).any(dim=1)
+                        | ((torch.abs(gap_md) <= margin) & md).any(dim=1))
+        ma = ma & (gap_ma < 0)
+        md = md & (gap_md < 0)
     else:
         todo = torch.ones(R, dtype=torch.bool, device=dev)
 
@@ -321,14 +343,15 @@ def _ppcf_rows(t_ball, n_steps, ta, ma, td, md, ld, params: PPCFParams, laurie: 
     if start_mode == "ball_arrival":
         t0 = t_ball[idx] - dt
     else:
-        t0 = torch.full((idx.numel(),), -dt, dtype=F32, device=dev)
+        t0 = torch.full((idx.numel(),), -dt, dtype=dtype, device=dev)
     ns = n_steps[idx]
     ta_l, td_l, ld_l = ta[idx], td[idx], ld[idx]
-    ma_l, md_l = ma[idx].to(F32), md[idx].to(F32)
+    ma_l, md_l = ma[idx].to(dtype), md[idx].to(dtype)
     pa_j = torch.zeros_like(ta_l)
     pd_j = torch.zeros_like(td_l)
-    tot_a = torch.zeros(idx.numel(), dtype=F32, device=dev)
+    tot_a = torch.zeros(idx.numel(), dtype=dtype, device=dev)
     tot_d = torch.zeros_like(tot_a)
+    near_l = torch.zeros(idx.numel(), dtype=torch.bool, device=dev)
 
     def write_back(sel):
         rows = idx[sel]
@@ -336,10 +359,13 @@ def _ppcf_rows(t_ball, n_steps, ta, ma, td, md, ld, params: PPCFParams, laurie: 
         p_att[rows] = a
         p_def[rows] = d
         not_conv[rows] = (1.0 - (a + d)) > tol
+        near[rows] |= near_l[sel]
 
     i = 1
     while idx.numel():
-        cont = ((1.0 - (tot_a + tot_d)) > tol) & (i < ns)
+        gap = (1.0 - (tot_a + tot_d)) - tol
+        near_l |= torch.abs(gap) <= margin
+        cont = (gap > 0) & (i < ns)
         n_cont = int(cont.sum())
         if n_cont == 0:
             break
@@ -348,6 +374,7 @@ def _ppcf_rows(t_ball, n_steps, ta, ma, td, md, ld, params: PPCFParams, laurie: 
             idx, t0, ns = idx[cont], t0[cont], ns[cont]
             ta_l, td_l, ld_l, ma_l, md_l = ta_l[cont], td_l[cont], ld_l[cont], ma_l[cont], md_l[cont]
             pa_j, pd_j, tot_a, tot_d = pa_j[cont], pd_j[cont], tot_a[cont], tot_d[cont]
+            near_l = near_l[cont]
             cont = torch.ones(idx.numel(), dtype=torch.bool, device=dev)
         T = t0 + i * dt
         rem = (1.0 - tot_a - tot_d) * cont  # finished rows get a zero update (frozen)
@@ -365,7 +392,7 @@ def _ppcf_rows(t_ball, n_steps, ta, ma, td, md, ld, params: PPCFParams, laurie: 
         over = tot > 1.0
         p_att = torch.where(over, p_att / tot, p_att)
         p_def = torch.where(over, p_def / tot, p_def)
-    return p_att, p_def, not_conv
+    return p_att, p_def, not_conv, near
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +427,67 @@ def _score(C, fe, ctx, *, c, s_w, b, tau, v_shot, a_radius, t_sigma, t_alpha, mo
     mean_w = torch.where(sum_tc > 0, num_w / torch.where(sum_tc > 0, sum_tc, 1.0),
                          torch.full_like(sum_tc, float("nan")))
     return O, sum_tc, mean_w
+
+
+def _defender_lambdas(cx, cy, params: PPCFParams, no: int, dtype):
+    """(K, 1 + no) lambdas for cells (cx, cy); GK column first, following the box rule."""
+    lam_gk_all = params.lambda_def * params.gk_lambda_mult
+    if params.gk_lambda_box_only:
+        box = (cx <= cfg.BOX_X_MAX) & (torch.abs(cy) <= cfg.BOX_Y_ABS_MAX)
+        lam_gk = torch.where(box, torch.full(cx.shape, lam_gk_all, dtype=dtype, device=cx.device),
+                             torch.full(cx.shape, params.lambda_def, dtype=dtype, device=cx.device))
+    else:
+        lam_gk = torch.full(cx.shape, lam_gk_all, dtype=dtype, device=cx.device)
+    return torch.cat([lam_gk[:, None], torch.full((cx.shape[0], no), params.lambda_def,
+                                                  dtype=dtype, device=cx.device)], dim=1)
+
+
+def _ppcf_rows_fp64(rows, fe, M, preps, cells_np, keep, params: PPCFParams, sw: dict,
+                    n_steps_rows, na: int, no: int):
+    """FP64 recomputation of selected (evaluation, cell) rows (D-041).
+
+    Arrival times, t_ball and lambdas of the selected rows are rebuilt from the FP64
+    host arrays with the same expressions as the FP32 batch path, then integrated by the
+    same _ppcf_rows. The offside set ``keep`` (E, Na) is the batch's own. Returns the
+    attacking control (K,) FP64 and not_converged (K,) bool."""
+    dev = rows.device
+    e = rows // M
+    m = rows % M
+    f = fe[e]
+
+    def t64(x):
+        return torch.as_tensor(np.asarray(x), dtype=F64, device=dev)
+
+    cells = t64(cells_np)
+    cx, cy = cells[m, 0], cells[m, 1]                                   # (K,)
+    att_xy, att_p = _pad([p.att_xy for p in preps], na)
+    att_v, _ = _pad([p.att_v for p in preps], na)
+    out_xy, out_p = _pad([p.out_xy for p in preps], no)
+    out_v, _ = _pad([p.out_v for p in preps], no)
+    att_xy, att_v, out_xy, out_v = (t64(a)[f] for a in (att_xy, att_v, out_xy, out_v))
+    att_p = torch.as_tensor(att_p, device=dev)[f]
+    out_p = torch.as_tensor(out_p, device=dev)[f]
+    ball = t64(np.stack([p.ball for p in preps]))[f]                    # (K, 2)
+    gk_xy = t64(np.concatenate([p.slot_xy for p in preps]))[e]          # (K, 2)
+    gk_v = t64(np.concatenate([p.slot_v for p in preps]))[e]
+    rt, vmax = params.reaction_time, params.vmax
+
+    def tti(xy, v):  # xy, v (K, N, 2) -> (K, N); same expression as _run_batch.tti
+        rr = xy + v * rt
+        d = torch.hypot(cx[:, None] - rr[..., 0], cy[:, None] - rr[..., 1])
+        return rt + d / vmax
+
+    t_ball = torch.hypot(cx - ball[:, 0], cy - ball[:, 1]) / params.ball_speed
+    kp = keep[e]
+    ta = torch.where(kp & att_p, tti(att_xy, att_v), _INF)
+    ma = kp
+    td = torch.cat([tti(gk_xy[:, None, :], gk_v[:, None, :]),
+                    torch.where(out_p, tti(out_xy, out_v), _INF)], dim=1)
+    md = torch.cat([torch.ones_like(out_p[:, :1]), out_p], dim=1)
+    ld = _defender_lambdas(cx, cy, params, no, F64)
+    pa, _, nc, _ = _ppcf_rows(t_ball, n_steps_rows[rows], ta, ma, td, md, ld, params,
+                              sw["laurie"], sw["start"], sw["overflow"])
+    return pa, nc
 
 
 def _run_batch(preps: list, frames_idx: list, params: PPCFParams, sw: dict, sk: dict,
@@ -447,15 +535,7 @@ def _run_batch(preps: list, frames_idx: list, params: PPCFParams, sw: dict, sk: 
         keep[torch.arange(E, device=dev), carrier[fe]] = True
     n_offside = (att_p[fe] & ~keep).sum(dim=1)
 
-    # Defender lambdas: GK column follows the box rule.
-    lam_gk_all = params.lambda_def * params.gk_lambda_mult
-    if params.gk_lambda_box_only:
-        box = (cx <= cfg.BOX_X_MAX) & (torch.abs(cy) <= cfg.BOX_Y_ABS_MAX)
-        lam_gk = torch.where(box, lam_gk_all, params.lambda_def).to(F32)
-    else:
-        lam_gk = torch.full((M,), lam_gk_all, dtype=F32, device=dev)
-    lam = torch.cat([lam_gk[:, None], torch.full((M, no), params.lambda_def, dtype=F32,
-                                                 device=dev)], dim=1)  # (M, Nd)
+    lam = _defender_lambdas(cx, cy, params, no, F32)  # (M, Nd)
 
     nd = 1 + no
     ta = torch.where(keep[:, None, :], tti_att[fe], _INF).reshape(E * M, na)
@@ -465,9 +545,21 @@ def _run_batch(preps: list, frames_idx: list, params: PPCFParams, sw: dict, sk: 
     md = dp[fe][:, None, :].expand(E, M, nd).reshape(E * M, nd)
     ld = lam[None].expand(E, M, nd).reshape(E * M, nd)
     n_steps = torch.as_tensor(np.stack([p.n_steps for p in preps]), device=dev)
-    C, _, nc = _ppcf_rows(t_ball[fe].reshape(-1), n_steps[fe].reshape(-1), ta, ma, td, md, ld,
-                          params, sw["laurie"], sw["start"], sw["overflow"])
+    n_steps_rows = n_steps[fe].reshape(-1)
+    C, _, nc, near = _ppcf_rows(t_ball[fe].reshape(-1), n_steps_rows, ta, ma, td, md, ld,
+                                params, sw["laurie"], sw["start"], sw["overflow"])
     del ta, ma, td, md, ld
+    rows = torch.nonzero(near).squeeze(1) if sw["fp64_recompute"] else near[:0].nonzero().squeeze(1)
+    if rows.numel():
+        # D-041: rows within 1e-5 of a decision threshold are recomputed in FP64 from the
+        # FP64 host inputs with the same row inputs and the same _ppcf_rows code.
+        C64, nc64 = _ppcf_rows_fp64(rows, fe, M, preps, cells_np, keep, params, sw,
+                                    n_steps_rows, na, no)
+        C[rows] = C64.to(F32)
+        nc[rows] = nc64
+    n_fp64 = torch.zeros(E * M, dtype=torch.int64, device=dev)
+    n_fp64[rows] = 1
+    n_fp64 = n_fp64.view(E, M).sum(dim=1)
     C = C.view(E, M)
     nc = nc.view(E, M).sum(dim=1)
 
@@ -492,7 +584,7 @@ def _run_batch(preps: list, frames_idx: list, params: PPCFParams, sw: dict, sk: 
                 mods[n] = _t(np.stack([var_models[name][fi][n] for fi in frames_idx]), dev)
         res[name] = _score(C, fe, ctx, models=mods, **kw)
     out = {k: tuple(t.cpu().numpy() for t in v) for k, v in res.items()}
-    return out, nc.cpu().numpy(), n_offside.cpu().numpy(), n_slots
+    return out, nc.cpu().numpy(), n_offside.cpu().numpy(), n_fp64.cpu().numpy(), n_slots
 
 
 def counterfactual_curves(frames: Sequence[Frame], p_shot, xg_set, xg_empty, *,
@@ -510,13 +602,19 @@ def counterfactual_curves(frames: Sequence[Frame], p_shot, xg_set, xg_empty, *,
                           v_shot: float = cfg.V_SHOT, t_sigma: float = cfg.T_SIGMA,
                           t_alpha: float = cfg.T_ALPHA,
                           device: str = "cpu", batch_size: int = 16,
-                          variants: Sequence[dict] = ()) -> list:
+                          variants: Sequence[dict] = (),
+                          fp64_recompute: bool = True) -> list:
     """obso.counterfactual_curve for many frames; one dict per frame with the same keys.
 
     Models (p_shot, xg_set, xg_empty) take the reference's ArrayOrFn, or a list with one
     ArrayOrFn per frame. ``variants``: cheap plan 5-6 variants, each a dict with a 'name'
     and overrides from VARIANT_KEYS; they reuse C and add result['variants'][name] =
     {'O', 'sum_TC', 'mean_w', 'O_obs'}. The variant list itself is pending (G-30, G-31).
+
+    D-041: (evaluation, cell) rows whose PPCF shortcut / ttc-mask / convergence test came
+    within cfg.FP64_RECOMPUTE_MARGIN of its threshold are recomputed in FP64; the counts
+    are returned as 'n_fp64_recomputed' (per grid depth), '_obs' and '_total'.
+    ``fp64_recompute=False`` disables this and exists for diagnostics only.
     """
     start = _validate_switches(params, laurie_shortcuts, integration_start,
                                exempt_ball_carrier, ball_cell_eval_at_B, dobs_mode,
@@ -530,7 +628,8 @@ def counterfactual_curves(frames: Sequence[Frame], p_shot, xg_set, xg_empty, *,
     dev = torch.device(device)
     cells, area = obso.make_grid()
     models = {"p_shot": p_shot, "xg_set": xg_set, "xg_empty": xg_empty}
-    sw = dict(laurie=laurie_shortcuts, start=start, overflow=ppcf_overflow)
+    sw = dict(laurie=laurie_shortcuts, start=start, overflow=ppcf_overflow,
+              fp64_recompute=bool(fp64_recompute))
     sk = dict(exempt=exempt_ball_carrier,
               score=dict(c=c, s_w=s_w, b=b, tau=tau, v_shot=v_shot, a_radius=a_radius,
                          t_sigma=t_sigma, t_alpha=t_alpha))
@@ -547,8 +646,8 @@ def counterfactual_curves(frames: Sequence[Frame], p_shot, xg_set, xg_empty, *,
                     var_models[name] = {k: _eval_models(mo, k, cells, p.ball, p.bidx,
                                                         ball_cell_eval_at_B)
                                         for k, p in zip(idx, preps)}
-            out, nc, noff, n_slots = _run_batch(preps, idx, params, sw, sk, var, var_models,
-                                                dev, cells, area, v_ball_w)
+            out, nc, noff, nfp, n_slots = _run_batch(preps, idx, params, sw, sk, var,
+                                                     var_models, dev, cells, area, v_ball_w)
             pos = 0
             for j, p in enumerate(preps):
                 s = slice(pos, pos + n_slots[j])
@@ -567,6 +666,9 @@ def counterfactual_curves(frames: Sequence[Frame], p_shot, xg_set, xg_empty, *,
                     "mean_w_obs": float(mw[o]),
                     "n_not_converged_obs": int(nc[o]),
                     "n_not_converged_total": int(nc[s].sum()),
+                    "n_fp64_recomputed": nfp[g].astype(np.int64),
+                    "n_fp64_recomputed_obs": int(nfp[o]),
+                    "n_fp64_recomputed_total": int(nfp[s].sum()),
                 }
                 if var:
                     r["variants"] = {name: {"O": out[name][0][g].copy(),

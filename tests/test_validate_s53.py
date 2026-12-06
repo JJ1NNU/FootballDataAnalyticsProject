@@ -304,7 +304,8 @@ def test_touch_changes_kink_and_slowdown():
 def test_first_touch_detects_kink_with_player():
     x, y = _straight_then_kink()
     kink = (x[30], y[30])
-    players = [(0.0, 0.0), (kink[0] + 1.0, kink[1]), (kink[0] - 1.5, 0.0)]  # passer, receiver, nearby
+    # passer, receiver at the kink, a player the straight ball passes 1 m from (no change there)
+    players = [(0.0, 0.0), (kink[0] + 1.0, kink[1]), (kink[0] - 6.0, 1.0)]
     bx, by, px, py, ds, da = _touch_inputs(x, y, players)
     ft = V.first_touch(bx, by, px, py, 0, 59, 0, ds, da, 2.0, 2.0, 20.0)
     assert not ft["missing"] and ft["player"] == 1
@@ -357,24 +358,31 @@ def test_first_touch_stop_frame_and_dead():
 
 
 def test_match_strict_first_touch_endpoint():
-    """Synthetic match: ball rolls raw 60 -> 95 (frames 120-160) and stops; a defender-side
-    player (team 0) stands at the stop point. The deceleration there is the touch."""
-    rows = [dict(ts=4.8), dict(type="generic", name="TacklingGame", ts=8.0, team=-1, pid=None, _win=0)]
+    """Synthetic match: ball rolls raw 60 -> 95 (frames 120-160) and stops; an attacker (team 1,
+    P17) stands at the stop point. The deceleration there is the touch."""
+    rows = [dict(ts=4.8), dict(type="generic", name="TacklingGame", ts=8.0, team=-1, pid=None, _win=1)]
     ev, ex = _events(rows)
     md, extras = _match(ev, ex)
-    md.X[:, 5], md.Y[:, 5] = 96.0, 0.0
+    md.X[:, 17], md.Y[:, 17] = 96.0, 0.0
     strict = dataclasses.replace(OPTS, endpoint_rule="strict_first_touch")
     tab = V.s53_match(md, extras, FOPTS, strict, SYNC, OBSO_KW)
     r = tab.loc[0]
-    assert pd.isna(r["reason"]) and not r["touch_missing"]
-    assert r["touch_pid"] == "P5" and r["touch_team"] == 0 and r["outcome_team"] == 0
+    assert pd.isna(r["reason"]) and not r["touch_missing"] and r["label"] == 1.0
+    assert r["touch_pid"] == "P17" and r["touch_team"] == 1 and r["outcome_team"] == 1
     assert not r["touch_outcome_mismatch"]
     assert 150 <= r["k_end"] <= 160 and np.isclose(r["t_end_s"], (r["k_end"] - r["k_pass"]) / FPS)
-    assert 9.0 <= r["end_x"] <= 13.0           # rotated: raw 95 -> 10
+    assert 9.0 <= r["end_x"] <= 13.0 and np.isclose(r["L"], 27.0)   # rotated: raw 95 -> 10
     base = V.s53_match(md, extras, FOPTS, OPTS, SYNC, OBSO_KW).loc[0]
     assert base["k_end"] == base["k_next"] and not base["touch_missing"]
-    # no player near the ball path end -> no touch detected
-    md.X[:, 5] = 80.0 - 10.0
+    # the event says team 0 won the ball: touch team != outcome team is flagged
+    rows[1]["_win"] = 0
+    ev, ex = _events(rows)
+    md2, extras2 = _match(ev, ex)
+    md2.X[:, 17], md2.Y[:, 17] = 96.0, 0.0
+    r2 = V.s53_match(md2, extras2, FOPTS, strict, SYNC, OBSO_KW).loc[0]
+    assert r2["touch_outcome_mismatch"] and r2["label"] == 0.0
+    # nobody near the ball's stop point -> no touch detected
+    md.X[:, 17] = 70.0
     tab = V.s53_match(md, extras, FOPTS, strict, SYNC, OBSO_KW)
     assert tab.loc[0, "reason"] == "no_touch_detected" and tab.loc[0, "touch_missing"]
 
