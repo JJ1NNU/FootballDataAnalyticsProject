@@ -917,8 +917,11 @@ def run_s03(opts: SBOptions, out_dir: Path = MODELS_DIR, report_dir: Path = REPO
 
 
 if __name__ == "__main__":  # pragma: no cover
-    from .decided import sb_options
+    # Import the package module so pickled classes are stored as gk_sweeper.models_sb.*,
+    # not __main__.* (S03 audit fix).
+    from gk_sweeper import models_sb as _mod
+    from gk_sweeper.decided import sb_options
 
-    res = run_s03(sb_options())
+    res = _mod.run_s03(sb_options())
     print(json.dumps({"counts": res["counts"], "timing": res["timing"]}, indent=1))
     print(res["cv"].to_string())
