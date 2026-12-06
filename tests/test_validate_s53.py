@@ -17,7 +17,10 @@ OPTS = V.S53Options(s53_pass_population="open_play_all", s53_next_event="next_in
                     s53_missing_owner="opponent_of_event_team", s53_frame_tie="earlier",
                     s53_dead_window="pass_to_before_next", s53_defending_team="opponent_of_passer",
                     s53_carrier="passer", s53_logloss_clip=1e-15, s53_calib_bins="equal_width",
-                    s53_tie_rule="stop")
+                    s53_tie_rule="stop", endpoint_rule="next_event_ball",
+                    # test-only values; the D-024 thresholds are pending (user decision)
+                    touch_speed_change_mps=2.0, touch_angle_change_deg=20.0,
+                    touch_compare="sg_half_window")
 OBSO_KW = dict(laurie_shortcuts=False, integration_start="ball_arrival", exempt_ball_carrier=True,
                ppcf_overflow="normalize_if_over_1")
 FPS = 25.0
@@ -252,3 +255,146 @@ def test_none_sync_and_obso_switches_raise():
     for k in ("laurie_shortcuts", "exempt_ball_carrier", "ppcf_overflow"):
         with pytest.raises(NotImplementedError):
             V.s53_match(md, extras, FOPTS, OPTS, SYNC, {**OBSO_KW, k: None})
+
+
+# --- D-024 strict first touch ------------------------------------------------------
+def _touch_inputs(path_x, path_y, players_xy, compare="sg_half_window"):
+    """Ball path (n,), static players [(x, y), ...]; SG ball velocity with polyorder 1."""
+    n = len(path_x)
+    bx, by = np.asarray(path_x, float), np.asarray(path_y, float)
+    px = np.tile([p[0] for p in players_xy], (n, 1)).astype(float)
+    py = np.tile([p[1] for p in players_xy], (n, 1)).astype(float)
+    vx, vy, seg = V.ball_velocity(bx, by, np.ones(n, bool), np.ones(n, int), np.arange(n), 1, FPS)
+    ds, da = V.touch_changes(vx, vy, seg, compare)
+    return bx, by, px, py, ds, da
+
+
+def _straight_then_kink(n=60, k_kink=30, v=15.0):
+    """Ball moves +x at v m/s until k_kink, then +y at v m/s (90 deg turn at constant speed)."""
+    t = np.arange(n) / FPS
+    x = np.where(np.arange(n) <= k_kink, v * t, v * t[k_kink])
+    y = np.where(np.arange(n) <= k_kink, 0.0, v * (t - t[k_kink]))
+    return x, y
+
+
+def test_ball_velocity_sg_no_cap():
+    x = 30.0 * np.arange(40) / FPS             # 30 m/s, above the 12 m/s player cap
+    vx, vy, seg = V.ball_velocity(x, np.zeros(40), np.ones(40, bool), np.ones(40, int), np.arange(40), 1, FPS)
+    assert np.allclose(vx, 30.0) and np.allclose(vy, 0.0) and (seg == 0).all()
+    alive = np.ones(40, bool)
+    alive[20] = False
+    _, _, seg2 = V.ball_velocity(x, np.zeros(40), alive, np.ones(40, int), np.arange(40), 1, FPS)
+    assert seg2[19] != seg2[21] and seg2[20] == -1
+
+
+def test_touch_changes_kink_and_slowdown():
+    x, y = _straight_then_kink()
+    bx, by, _, _, ds, da = _touch_inputs(x, y, [(0.0, 50.0)])
+    assert np.isclose(da[30], 90.0, atol=1e-6) and np.isclose(ds[30], 0.0, atol=1e-6)
+    assert np.nanmax(da[:24]) < 1e-6 and np.isnan(da[:3]).all()
+    # deceleration: 15 m/s then 5 m/s from frame 30, same direction
+    v = np.where(np.arange(60) < 30, 15.0, 5.0)
+    xs = np.r_[0.0, np.cumsum(v[:-1] / FPS)]
+    _, _, _, _, ds2, da2 = _touch_inputs(xs, np.zeros(60), [(0.0, 50.0)])
+    assert np.isclose(np.nanmax(ds2), 10.0, atol=1e-6) and np.nanmax(da2) < 1e-6
+    _, _, _, _, ds3, _ = _touch_inputs(xs, np.zeros(60), [(0.0, 50.0)], "adjacent_frames")
+    assert np.nanmax(ds3) < 10.0 / 3   # SG smears the step over the 7-frame window
+
+
+def test_first_touch_detects_kink_with_player():
+    x, y = _straight_then_kink()
+    kink = (x[30], y[30])
+    players = [(0.0, 0.0), (kink[0] + 1.0, kink[1]), (kink[0] - 1.5, 0.0)]  # passer, receiver, nearby
+    bx, by, px, py, ds, da = _touch_inputs(x, y, players)
+    ft = V.first_touch(bx, by, px, py, 0, 59, 0, ds, da, 2.0, 2.0, 20.0)
+    assert not ft["missing"] and ft["player"] == 1
+    # the first frame with a player within 2 m and a change >= threshold; must lie at/just before the kink
+    assert 25 <= ft["k_end"] <= 30
+    k = ft["k_end"]
+    assert np.hypot(bx[k] - kink[0], by[k] - kink[1]) < 2.0
+
+
+def test_first_touch_requires_change_not_only_proximity():
+    # ball passes 1 m from a defender in a straight line: no touch -> missing
+    x = 15.0 * np.arange(60) / FPS
+    bx, by, px, py, ds, da = _touch_inputs(x, np.zeros(60), [(0.0, 0.0), (6.0, 1.0)])
+    ft = V.first_touch(bx, by, px, py, 0, 59, 0, ds, da, 2.0, 2.0, 20.0)
+    assert ft["missing"] and ft["k_end"] == -1
+
+
+def test_first_touch_excludes_passer_initial_run():
+    # passer kicks with an abrupt change at frame 3 (from rest to 15 m/s) while within 2 m;
+    # the same kick must not count as the passer's own touch
+    n = 60
+    v = np.where(np.arange(n) < 3, 0.0, 15.0)
+    x = np.r_[0.0, np.cumsum(v[:-1] / FPS)]
+    bx, by, px, py, ds, da = _touch_inputs(x, np.zeros(n), [(0.0, 0.5)])
+    assert np.nanmax(ds[:8]) >= 2.0
+    assert V.first_touch(bx, by, px, py, 0, n - 1, 0, ds, da, 2.0, 2.0, 20.0)["missing"]
+    # without the passer exclusion the kick would be picked up
+    ft = V.first_touch(bx, by, px, py, 0, n - 1, -1, ds, da, 2.0, 2.0, 20.0)
+    assert not ft["missing"] and ft["player"] == 0 and ft["k_end"] <= 8
+    # once the passer has left 2 m, a later return touch by the passer counts (one-two)
+    x2, y2 = _straight_then_kink()
+    pl = [(0.0, 0.0)]
+    bx, by, px, py, ds, da = _touch_inputs(x2, y2, pl)
+    px[40:, 0], py[40:, 0] = x2[30] + 0.5, 0.0
+    ft = V.first_touch(bx, by, px, py, 0, 59, 0, ds, da, 2.0, 2.0, 20.0)
+    assert ft["missing"]   # kink at 30 happens before the passer returns at 40, ball moves away
+    px[25:, 0] = x2[30] + 0.5
+    ft = V.first_touch(bx, by, px, py, 0, 59, 0, ds, da, 2.0, 2.0, 20.0)
+    assert not ft["missing"] and ft["player"] == 0
+
+
+def test_first_touch_stop_frame_and_dead():
+    x, y = _straight_then_kink()
+    bx, by, px, py, ds, da = _touch_inputs(x, y, [(0.0, 0.0), (x[30] + 1.0, 0.0)])
+    assert V.first_touch(bx, by, px, py, 0, 20, 0, ds, da, 2.0, 2.0, 20.0)["missing"]
+    alive = np.ones(60, bool)
+    alive[22] = False
+    assert V.touch_stop_frame(alive, 0, 59) == 21
+    assert V.touch_stop_frame(np.ones(60, bool), 0, 59) == 59
+
+
+def test_match_strict_first_touch_endpoint():
+    """Synthetic match: ball rolls raw 60 -> 95 (frames 120-160) and stops; a defender-side
+    player (team 0) stands at the stop point. The deceleration there is the touch."""
+    rows = [dict(ts=4.8), dict(type="generic", name="TacklingGame", ts=8.0, team=-1, pid=None, _win=0)]
+    ev, ex = _events(rows)
+    md, extras = _match(ev, ex)
+    md.X[:, 5], md.Y[:, 5] = 96.0, 0.0
+    strict = dataclasses.replace(OPTS, endpoint_rule="strict_first_touch")
+    tab = V.s53_match(md, extras, FOPTS, strict, SYNC, OBSO_KW)
+    r = tab.loc[0]
+    assert pd.isna(r["reason"]) and not r["touch_missing"]
+    assert r["touch_pid"] == "P5" and r["touch_team"] == 0 and r["outcome_team"] == 0
+    assert not r["touch_outcome_mismatch"]
+    assert 150 <= r["k_end"] <= 160 and np.isclose(r["t_end_s"], (r["k_end"] - r["k_pass"]) / FPS)
+    assert 9.0 <= r["end_x"] <= 13.0           # rotated: raw 95 -> 10
+    base = V.s53_match(md, extras, FOPTS, OPTS, SYNC, OBSO_KW).loc[0]
+    assert base["k_end"] == base["k_next"] and not base["touch_missing"]
+    # no player near the ball path end -> no touch detected
+    md.X[:, 5] = 80.0 - 10.0
+    tab = V.s53_match(md, extras, FOPTS, strict, SYNC, OBSO_KW)
+    assert tab.loc[0, "reason"] == "no_touch_detected" and tab.loc[0, "touch_missing"]
+
+
+@pytest.mark.parametrize("name", ["touch_speed_change_mps", "touch_angle_change_deg", "touch_compare"])
+def test_strict_touch_pending_raises(name):
+    ev, ex = _events([dict(ts=4.8), dict(ts=6.4)])
+    md, extras = _match(ev, ex)
+    strict = dataclasses.replace(OPTS, endpoint_rule="strict_first_touch", **{name: None})
+    with pytest.raises(NotImplementedError, match="D-024 thresholds pending|NEW-S07-7"):
+        V.s53_match(md, extras, FOPTS, strict, SYNC, OBSO_KW)
+    # the plan rule needs none of them
+    V.s53_match(md, extras, FOPTS, dataclasses.replace(OPTS, **{name: None}), SYNC, OBSO_KW)
+
+
+def test_endpoint_rule_none_and_bad_values():
+    with pytest.raises(NotImplementedError, match="G-68"):
+        V.require53(dataclasses.replace(OPTS, endpoint_rule=None), "endpoint_rule")
+    with pytest.raises(ValueError):
+        V.require53(dataclasses.replace(OPTS, endpoint_rule="first_2m"), "endpoint_rule")
+    with pytest.raises(ValueError):
+        V.require53(dataclasses.replace(OPTS, touch_speed_change_mps=-1.0), "touch_speed_change_mps")
+    assert V.require53(OPTS, "touch_radius_m") == 2.0

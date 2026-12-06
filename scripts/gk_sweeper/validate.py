@@ -388,8 +388,9 @@ def run_s05(mids, fopts: LF.FrameOptions, opts: S05Options, out: dict = S05_OUT)
 # ---------------------------------------------------------------------------
 # 5-3 C validation (S07)
 # ---------------------------------------------------------------------------
-# Plan 5-3: behind-the-line passes, end point = ball position at the next event's frame,
-# label = next event's team is the attacking team, C(end point) under two parameter sets.
+# Plan 5-3: behind-the-line passes, end point = ball position at the next event's frame
+# (or, D-024, at the strict first touch: S53Options.endpoint_rule), label = next event's team is
+# the attacking team, C(end point) under two parameter sets.
 # Undecided choices are switches in S53Options (None -> NotImplementedError). obso switches
 # (G-17, G-45, G-18, G-46) are passed through to obso unchanged (obso raises on None).
 S53_OUTCOME_TYPES = tuple(C.V53_OUTCOME_EVENT_TYPES)       # plan 5-3
@@ -433,6 +434,19 @@ class S53Options:
     s53_calib_bins: str | None = None
     # NEW-S07-6: equal log loss of the two sets: 'stop' (raise, ask) or 'keep_main'.
     s53_tie_rule: str | None = None
+    # D-024 (G-68): pass end point. 'next_event_ball' = ball at the next event's frame (plan text);
+    #   'strict_first_touch' = ball at the first frame after the pass where a player is within
+    #   touch_radius_m of the ball AND the ball's speed or direction changes abruptly.
+    endpoint_rule: str | None = None
+    # D-024 thresholds (pending, measured in check_touch): |speed change| (m/s) and direction
+    #   change (deg) at the frame; a frame counts when either reaches its threshold (>=).
+    touch_speed_change_mps: float | None = None
+    touch_angle_change_deg: float | None = None
+    # D-024: 2 m, the plan's ball-carrier radius (3-3-3).
+    touch_radius_m: float | None = C.BALL_CARRIER_RADIUS
+    # NEW-S07-7: frames compared for the change at frame k: 'adjacent_frames' = SG velocity at
+    #   k-1 vs k; 'sg_half_window' = SG velocity at k-3 vs k+3 (the two 7-frame windows meet at k).
+    touch_compare: str | None = None
 
 
 _S53_ALLOWED = {
@@ -445,12 +459,17 @@ _S53_ALLOWED = {
     "s53_carrier": ("passer", "nearest_attacker"),
     "s53_calib_bins": ("equal_width", "quantile"),
     "s53_tie_rule": ("stop", "keep_main"),
+    "endpoint_rule": ("next_event_ball", "strict_first_touch"),
+    "touch_compare": ("adjacent_frames", "sg_half_window"),
 }
+_S53_NUMERIC = ("s53_logloss_clip", "touch_speed_change_mps", "touch_angle_change_deg", "touch_radius_m")
+S53_TOUCH_LAG = {"adjacent_frames": (1, 0), "sg_half_window": (C.SG_WINDOW // 2, C.SG_WINDOW // 2)}
 _S53_PENDING_ID = {
     "s53_pass_population": "G-23", "s53_next_event": "G-24", "s53_missing_owner": "G-55",
     "s53_frame_tie": "G-67", "s53_dead_window": "NEW-S07-1", "s53_defending_team": "NEW-S07-2",
     "s53_carrier": "NEW-S07-3", "s53_logloss_clip": "NEW-S07-4", "s53_calib_bins": "NEW-S07-5",
-    "s53_tie_rule": "NEW-S07-6",
+    "s53_tie_rule": "NEW-S07-6", "endpoint_rule": "G-68", "touch_speed_change_mps": "D-024 thresholds",
+    "touch_angle_change_deg": "D-024 thresholds", "touch_radius_m": "D-024", "touch_compare": "NEW-S07-7",
 }
 
 
@@ -459,9 +478,13 @@ def require53(opts: S53Options, name: str):
     if val is None:
         raise NotImplementedError(
             f"{_S53_PENDING_ID[name]} pending: S53Options.{name} is undecided (user decision needed).")
-    if name == "s53_logloss_clip":
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not 0 <= val < 0.5:
+    if name in _S53_NUMERIC:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not np.isfinite(val):
+            raise ValueError(f"S53Options.{name}={val!r} must be a finite number")
+        if name == "s53_logloss_clip" and not 0 <= val < 0.5:
             raise ValueError(f"S53Options.s53_logloss_clip={val!r} must be in [0, 0.5)")
+        if name != "s53_logloss_clip" and not val > 0:
+            raise ValueError(f"S53Options.{name}={val!r} must be > 0")
         return float(val)
     if val not in _S53_ALLOWED[name]:
         raise ValueError(f"S53Options.{name}={val!r} not in {_S53_ALLOWED[name]}")
@@ -600,6 +623,96 @@ def behind_line(end_x: float, line_x: float) -> bool:
     return bool(end_x < line_x)
 
 
+# --- D-024 strict first touch ------------------------------------------------
+def ball_velocity(BX, BY, alive, period, frame_id, polyorder: int, fps: float = C.IDSSE_FPS):
+    """Ball velocity by the load_frames SG rule (window 7, deriv 1, mode 'interp') per alive run
+    (>= 7 frames) and per contiguous non-NaN ball segment; no speed cap (the 12 m/s cap is for
+    players). Returns (VBX, VBY, seg) with seg = segment id (-1 where no velocity)."""
+    from scipy.signal import savgol_filter
+
+    BX = np.asarray(BX, dtype=np.float64)
+    BY = np.asarray(BY, dtype=np.float64)
+    VX = np.full(len(BX), np.nan)
+    VY = np.full(len(BX), np.nan)
+    seg_id = np.full(len(BX), -1, dtype=np.int64)
+    kw = dict(window_length=C.SG_WINDOW, polyorder=int(polyorder), deriv=C.SG_DERIV,
+              delta=1.0 / fps, mode="interp")
+    sid = 0
+    for s, e in LF.contiguous_runs(alive, period, frame_id):
+        if e - s < C.MIN_SEGMENT_FRAMES:
+            continue
+        ok = np.isfinite(BX[s:e]) & np.isfinite(BY[s:e])
+        idx = np.where(ok)[0]
+        if len(idx) == 0:
+            continue
+        for seg in np.split(idx, np.where(np.diff(idx) != 1)[0] + 1):
+            if len(seg) < C.MIN_SEGMENT_FRAMES:
+                continue
+            g = s + seg
+            VX[g] = savgol_filter(BX[g], **kw)
+            VY[g] = savgol_filter(BY[g], **kw)
+            seg_id[g] = sid
+            sid += 1
+    return VX, VY, seg_id
+
+
+def touch_changes(VBX, VBY, seg, compare: str):
+    """Per frame k: (|speed change| m/s, direction change deg) between the ball velocity at
+    k - a and k + b (S53_TOUCH_LAG[compare]); NaN when either end is missing, the two ends lie
+    in different SG segments, or (direction only) either speed is 0."""
+    if compare not in S53_TOUCH_LAG:
+        raise ValueError(compare)
+    a, b = S53_TOUCH_LAG[compare]
+    VBX, VBY, seg = np.asarray(VBX, float), np.asarray(VBY, float), np.asarray(seg)
+    n = len(VBX)
+    ds = np.full(n, np.nan)
+    da = np.full(n, np.nan)
+    if n <= a + b:
+        return ds, da
+    k = np.arange(a, n - b)
+    i0, i1 = k - a, k + b
+    same = (seg[i0] >= 0) & (seg[i0] == seg[i1])
+    s0, s1 = np.hypot(VBX[i0], VBY[i0]), np.hypot(VBX[i1], VBY[i1])
+    dsp = np.abs(s1 - s0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cosang = (VBX[i0] * VBX[i1] + VBY[i0] * VBY[i1]) / (s0 * s1)
+    ang = np.degrees(np.arccos(np.clip(cosang, -1.0, 1.0)))
+    ang = np.where((s0 > 0) & (s1 > 0), ang, np.nan)
+    ds[k] = np.where(same, dsp, np.nan)
+    da[k] = np.where(same, ang, np.nan)
+    return ds, da
+
+
+def first_touch(bx, by, px, py, k_pass: int, k_stop: int, passer: int, dspeed, dangle,
+                radius: float, speed_thr: float, angle_thr: float) -> dict:
+    """D-024 end point: first k in (k_pass, k_stop] with a player within `radius` of the ball
+    and (dspeed[k] >= speed_thr or dangle[k] >= angle_thr). The passer is ignored while still
+    within `radius` right after the pass (initial run only; passer < 0 = unknown, no exclusion).
+    px, py: (n, players). The touching player is the nearest eligible player within radius."""
+    px, py = np.asarray(px), np.asarray(py)
+    passer_left = passer < 0
+    for k in range(int(k_pass) + 1, int(k_stop) + 1):
+        d = np.hypot(px[k] - bx[k], py[k] - by[k])
+        d = np.where(np.isfinite(d), d, np.inf)
+        if not passer_left:
+            if d[passer] <= radius:
+                d[passer] = np.inf
+            else:
+                passer_left = True
+        if not (d <= radius).any():
+            continue
+        if (np.nan_to_num(dspeed[k], nan=-np.inf) >= speed_thr
+                or np.nan_to_num(dangle[k], nan=-np.inf) >= angle_thr):
+            return dict(k_end=k, player=int(np.argmin(d)), missing=False)
+    return dict(k_end=-1, player=-1, missing=True)
+
+
+def touch_stop_frame(alive, k_pass: int, k_next: int) -> int:
+    """Last frame of the touch search: k_next, or the frame before the first dead frame."""
+    dead = np.where(~np.asarray(alive[k_pass + 1:k_next + 1], bool))[0]
+    return int(k_pass + dead[0]) if len(dead) else int(k_next)
+
+
 # --- C at a point ------------------------------------------------------------
 def ppcf_at_point(point, ball_xy, att_xy, att_v, def_xy, def_v, gk_index: int, carrier_index: int,
                   params, *, laurie_shortcuts=None, integration_start=None,
@@ -649,6 +762,12 @@ def s53_match(md: LF.MatchData, extras: pd.DataFrame, fopts: LF.FrameOptions, op
     window = require53(opts, "s53_dead_window")
     def_rule = require53(opts, "s53_defending_team")
     carrier_rule = require53(opts, "s53_carrier")
+    endpoint = require53(opts, "endpoint_rule")
+    if endpoint == "strict_first_touch":
+        t_radius = require53(opts, "touch_radius_m")
+        t_speed = require53(opts, "touch_speed_change_mps")
+        t_angle = require53(opts, "touch_angle_change_deg")
+        t_cmp = require53(opts, "touch_compare")
     fix = LF.require(fopts, "fix_misassigned_period")
     rule = LF.require(fopts, "player_count_rule")
     polyorder = LF.require(fopts, "sg_polyorder")
@@ -676,6 +795,9 @@ def s53_match(md: LF.MatchData, extras: pd.DataFrame, fopts: LF.FrameOptions, op
     VX, VY, _ = LF.sg_velocity(md.X, md.Y, runs, polyorder, clip, md.fps)
     pidx = {str(p): i for i, p in enumerate(md.pids)}
     sets = s53_param_sets()
+    if endpoint == "strict_first_touch":
+        VBX, VBY, bseg = ball_velocity(md.BX, md.BY, md.alive, md.period, md.frame_id, polyorder, md.fps)
+        dspeed, dangle = touch_changes(VBX, VBY, bseg, t_cmp)
 
     is_pass = (ev["kind"] == "PASS").to_numpy()
     pass_rows = np.where(is_pass)[0]
@@ -687,7 +809,10 @@ def s53_match(md: LF.MatchData, extras: pd.DataFrame, fopts: LF.FrameOptions, op
                  set_piece=ev.at[i, "set_piece"] if isinstance(ev.at[i, "set_piece"], str) else None,
                  k_pass=int(k_ev[i]), next_row=int(j),
                  next_kind=ev.at[j, "kind"] if j >= 0 else None, k_next=int(k_ev[j]) if j >= 0 else -1,
-                 reason=None, behind=False, label=np.nan, team_mismatch=False)
+                 reason=None, behind=False, label=np.nan, team_mismatch=False,
+                 k_end=-1, t_end_s=np.nan, touch_missing=False, touch_pid=None, touch_team=-1,
+                 outcome_team=int(ev.at[j, "outcome_team"]) if j >= 0 else -1,
+                 touch_outcome_mismatch=False)
         rows.append(r)
         kp = r["k_pass"]
         if isinstance(r["set_piece"], str):
@@ -712,6 +837,20 @@ def s53_match(md: LF.MatchData, extras: pd.DataFrame, fopts: LF.FrameOptions, op
         if not (gk_ok[kp] and cnt_ok[kp]):
             r["reason"] = "player_filter"
             continue
+        if endpoint == "strict_first_touch":
+            ft = first_touch(md.BX, md.BY, md.X, md.Y, kp, touch_stop_frame(md.alive, kp, kn),
+                             pidx.get(str(ev.at[i, "pid"]), -1), dspeed, dangle, t_radius, t_speed, t_angle)
+            if ft["missing"]:
+                r["touch_missing"] = True
+                r["reason"] = "no_touch_detected"
+                continue
+            ke = int(ft["k_end"])
+            r.update(touch_pid=str(md.pids[ft["player"]]), touch_team=int(md.team_of[ft["player"]]))
+            r["touch_outcome_mismatch"] = bool(r["outcome_team"] >= 0 and r["touch_team"] != r["outcome_team"])
+        else:
+            ke = kn
+        r["k_end"] = ke
+        r["t_end_s"] = float(md.ts[ke] - md.ts[kp])
         own = int(md.own[kp])
         if def_rule == "opponent_of_passer":
             dfn = 1 - r["pass_team"] if r["pass_team"] >= 0 else -1
@@ -728,7 +867,7 @@ def s53_match(md: LF.MatchData, extras: pd.DataFrame, fopts: LF.FrameOptions, op
         r["team_mismatch"] = bool(own >= 0 and own != r["pass_team"])
         f = bool(flip[(dfn, r["period"])])
         bx, by = LF.rotate_xy(md.BX[kp], md.BY[kp], f)
-        ex, ey = LF.rotate_xy(md.BX[kn], md.BY[kn], f)
+        ex, ey = LF.rotate_xy(md.BX[ke], md.BY[ke], f)
         if not np.isfinite([bx, by, ex, ey]).all():
             r["reason"] = "ball_missing"
             continue
