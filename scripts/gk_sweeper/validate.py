@@ -1,4 +1,5 @@
-"""Validation checks (plan section 5). Implemented here: 5-1 coordinates, 5-2 event sync (S05).
+"""Validation checks (plan section 5). Implemented here: 5-1 coordinates, 5-2 event sync (S05),
+5-3 C validation (S07, switches in ``S53Options``).
 
 Choices the plan does not pin down are switches in ``S05Options`` (and ``load_frames.FrameOptions``
 for G-01 / G-12b). Every switch defaults to None; using a None switch raises NotImplementedError.
@@ -21,6 +22,7 @@ import pandas as pd
 
 from gk_sweeper import config as C
 from gk_sweeper import load_frames as LF
+from gk_sweeper import obso as O
 
 # plan 5-1: GK x within 5-25 m, gap L - x_GK within 10-35 m (inclusive bounds)
 S51_GK_X_RANGE = (5.0, 25.0)
@@ -381,6 +383,508 @@ def run_s05(mids, fopts: LF.FrameOptions, opts: S05Options, out: dict = S05_OUT)
     save_s05_json(dict(options=opts, frame_options=fopts, table=t52, offsets=offsets_to_json(offs),
                        excluded_halves=excl, all_pass=bool(t52["pass"].all())), out["s52"])
     return dict(s51=t51, s52=t52, offsets=offs, excluded_halves=excl)
+
+
+# ---------------------------------------------------------------------------
+# 5-3 C validation (S07)
+# ---------------------------------------------------------------------------
+# Plan 5-3: behind-the-line passes, end point = ball position at the next event's frame,
+# label = next event's team is the attacking team, C(end point) under two parameter sets.
+# Undecided choices are switches in S53Options (None -> NotImplementedError). obso switches
+# (G-17, G-45, G-18, G-46) are passed through to obso unchanged (obso raises on None).
+S53_OUTCOME_TYPES = tuple(C.V53_OUTCOME_EVENT_TYPES)       # plan 5-3
+S53_EXCLUDE_TYPES = tuple(C.V53_EXCLUDE_EVENT_TYPES)       # plan 5-3
+S53_OFFSIDE_TYPE = "GENERIC:Offside"                       # G-24 recommendation (exclusion)
+S53_CALIB_BINS = 10                                        # brief: calibration curve, 10 bins
+S53_SET_NAMES = ("main", "laurie")                         # main = Spearman MAP + GK x3 box only
+S53_FRAME_TIE_TOL_S = 1e-6  # |dt_left - dt_right| below this counts as an exact tie (G-67)
+CHECK_DIR_S07 = LF.CACHE_DIR / "check_s07"
+S53_OUT_FINAL = C.DERIVED_DIR / "s07_c_validation"  # only after the switches are decided
+
+
+@dataclass(frozen=True)
+class S53Options:
+    # G-23: pass population. 'open_play_all' = PASS without SetPieceType qualifier;
+    #   'analysis_frame_conditions' = additionally the pass frame satisfies a caller-given
+    #   3-3 condition mask (frame_cond_mask argument).
+    s53_pass_population: str | None = None
+    # G-24: next event. 'next_in_list' = first later event whose type is in the 5-3 list; an
+    #   excluded type (FOUL_COMMITTED, GENERIC:Delete, GENERIC:Offside) met first -> excluded.
+    #   'immediate_next' = the very next event; excluded type -> excluded; any other type not in
+    #   the list (incl. Offside, BALL_OUT, ...) -> excluded as 'next_not_outcome_type'.
+    s53_next_event: str | None = None
+    # G-55: matched frame without ball_owning_team (LF.EVENT_MISSING_OWNER values).
+    s53_missing_owner: str | None = None
+    # G-67: equidistant frames: 'earlier' = previous frame; 'as_load_frames' = LF.nearest_frame.
+    s53_frame_tie: str | None = None
+    # NEW-S07-1: tracking frames checked for dead ball: 'pass_to_before_next' = [k_pass, k_next),
+    #   'pass_to_next' = [k_pass, k_next].
+    s53_dead_window: str | None = None
+    # NEW-S07-2: defending team of the pass: 'tracking_non_owner' (3-2-3 event rule at the pass
+    #   frame) or 'opponent_of_passer' (1 - pass event team). Attacking team = 1 - defending.
+    s53_defending_team: str | None = None
+    # NEW-S07-3: ball carrier row for obso.onside_mask (matters only with G-18 = True):
+    #   'passer' = the pass event player; 'nearest_attacker' = attacker nearest the ball.
+    s53_carrier: str | None = None
+    # NEW-S07-4: log-loss probability clip eps (p -> [eps, 1 - eps]); C can be exactly 0 or 1
+    #   with the Laurie shortcuts (G-17), which makes the unclipped log loss infinite.
+    s53_logloss_clip: float | None = None
+    # NEW-S07-5: calibration bins: 'equal_width' (0.1 wide on [0, 1]) or 'quantile' (deciles).
+    s53_calib_bins: str | None = None
+    # NEW-S07-6: equal log loss of the two sets: 'stop' (raise, ask) or 'keep_main'.
+    s53_tie_rule: str | None = None
+
+
+_S53_ALLOWED = {
+    "s53_pass_population": ("open_play_all", "analysis_frame_conditions"),
+    "s53_next_event": ("next_in_list", "immediate_next"),
+    "s53_missing_owner": tuple(LF.EVENT_MISSING_OWNER),
+    "s53_frame_tie": ("earlier", "as_load_frames"),
+    "s53_dead_window": ("pass_to_before_next", "pass_to_next"),
+    "s53_defending_team": ("tracking_non_owner", "opponent_of_passer"),
+    "s53_carrier": ("passer", "nearest_attacker"),
+    "s53_calib_bins": ("equal_width", "quantile"),
+    "s53_tie_rule": ("stop", "keep_main"),
+}
+_S53_PENDING_ID = {
+    "s53_pass_population": "G-23", "s53_next_event": "G-24", "s53_missing_owner": "G-55",
+    "s53_frame_tie": "G-67", "s53_dead_window": "NEW-S07-1", "s53_defending_team": "NEW-S07-2",
+    "s53_carrier": "NEW-S07-3", "s53_logloss_clip": "NEW-S07-4", "s53_calib_bins": "NEW-S07-5",
+    "s53_tie_rule": "NEW-S07-6",
+}
+
+
+def require53(opts: S53Options, name: str):
+    val = getattr(opts, name)
+    if val is None:
+        raise NotImplementedError(
+            f"{_S53_PENDING_ID[name]} pending: S53Options.{name} is undecided (user decision needed).")
+    if name == "s53_logloss_clip":
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not 0 <= val < 0.5:
+            raise ValueError(f"S53Options.s53_logloss_clip={val!r} must be in [0, 0.5)")
+        return float(val)
+    if val not in _S53_ALLOWED[name]:
+        raise ValueError(f"S53Options.{name}={val!r} not in {_S53_ALLOWED[name]}")
+    return val
+
+
+class S53TieUnresolved(RuntimeError):
+    """Both sets have the same log loss and s53_tie_rule == 'stop'."""
+
+
+# --- events -----------------------------------------------------------------
+def event_kind(type_, name) -> str:
+    """kloppy event_type, with generic events written 'GENERIC:<event_name>' (plan 5-3)."""
+    t = str(type_)
+    return f"GENERIC:{name}" if t.lower() == "generic" else t
+
+
+def load_event_extras(mid: str, raw_dir: Path = C.RAW_IDSSE_DIR,
+                      cache_dir: Path = LF.RAW_CACHE_DIR) -> pd.DataFrame:
+    """Per event (same order as MatchData.events): SetPieceType qualifier and the
+    TacklingGame raw_event['WinnerTeam'] mapped to the tracking team index (-1 if none).
+    The cached MatchData.events has neither, so the event XML is read again with kloppy."""
+    from kloppy import sportec
+
+    meta_xml, _, ev_xml = LF._raw_files(mid, raw_dir)
+    meta = json.loads((Path(cache_dir) / f"{mid}_meta.json").read_text())
+    tid = {t["team_id"]: k for k, t in enumerate(meta["teams"])}
+    ds = sportec.load_event(event_data=ev_xml, meta_data=meta_xml)
+    rows = []
+    for e in ds.events:
+        sp = [q.value for q in (e.qualifiers or []) if type(q).__name__ == "SetPieceQualifier"]
+        raw = e.raw_event if isinstance(e.raw_event, dict) else {}
+        wt = raw.get("WinnerTeam")
+        et = e.event_type.value if hasattr(e.event_type, "value") else str(e.event_type)
+        rows.append(dict(kind=event_kind(et, e.event_name), period_raw=int(e.period.id),
+                         set_piece=(str(sp[0].value if hasattr(sp[0], "value") else sp[0]) if sp else None),
+                         winner_team=tid.get(wt, -1) if wt is not None else -1))
+    return pd.DataFrame(rows)
+
+
+def s53_events(md: LF.MatchData, extras: pd.DataFrame, fix_misassigned_period: bool) -> pd.DataFrame:
+    """Events with kind, set_piece and outcome team, after the G-12b fix, stably sorted by
+    (period, ts) so that 'next event' follows time order once misassigned events move."""
+    ev = md.events.copy()
+    if len(extras) != len(ev):
+        raise ValueError(f"{md.mid}: extras {len(extras)} rows vs events {len(ev)}")
+    kind = [event_kind(t, n) for t, n in zip(ev["type"], ev["name"])]
+    if list(extras["kind"]) != kind or not (extras["period_raw"].to_numpy() == ev["period"].to_numpy()).all():
+        raise ValueError(f"{md.mid}: extras are not aligned with the cached events")
+    ev["kind"] = kind
+    ev["set_piece"] = extras["set_piece"].to_numpy()
+    ev["winner_team"] = extras["winner_team"].to_numpy()
+    ev["orig_index"] = np.arange(len(ev))
+    ev = LF.fix_event_periods(ev, md.ev_periods, bool(fix_misassigned_period))
+    ev = ev.sort_values(["period", "ts", "orig_index"], kind="stable").reset_index(drop=True)
+    # outcome team: TacklingGame -> WinnerTeam (S00 audit), otherwise the event team
+    tg = ev["kind"] == "GENERIC:TacklingGame"
+    ev["outcome_team"] = np.where(tg, ev["winner_team"], ev["team"]).astype(np.int64)
+    return ev
+
+
+def s53_nearest_frame(trk_period, trk_ts, period, ts, tie: str) -> np.ndarray:
+    """Nearest tracking frame in the same period (-1 if none). tie='earlier' resolves an
+    exact midpoint (within S53_FRAME_TIE_TOL_S) to the previous frame (G-67)."""
+    if tie == "as_load_frames":
+        return LF.nearest_frame(trk_period, trk_ts, period, ts)
+    if tie != "earlier":
+        raise ValueError(tie)
+    period = np.asarray(period)
+    ts = np.asarray(ts, dtype=np.float64)
+    out = np.full(len(ts), -1, dtype=np.int64)
+    for p in np.unique(period):
+        fr = np.where(np.asarray(trk_period) == p)[0]
+        if len(fr) == 0:
+            continue
+        tp = np.asarray(trk_ts)[fr]
+        m = np.where(period == p)[0]
+        j = np.clip(np.searchsorted(tp, ts[m]), 1, len(tp) - 1)
+        dl, dr = ts[m] - tp[j - 1], tp[j] - ts[m]
+        left = dl <= dr + S53_FRAME_TIE_TOL_S
+        out[m] = fr[np.where(left, j - 1, j)]
+    return out
+
+
+def find_next_events(ev: pd.DataFrame, pass_rows, rule: str) -> list:
+    """For each pass row: (next_row or -1, reason or None) under G-24 rule.
+    Reasons: 'next_excluded_type', 'next_not_outcome_type', 'no_next_event',
+    'next_other_period'."""
+    kinds = ev["kind"].to_numpy()
+    per = ev["period"].to_numpy()
+    excl = set(S53_EXCLUDE_TYPES)
+    outc = set(S53_OUTCOME_TYPES)
+    out = []
+    for i in pass_rows:
+        j = i + 1
+        res = (-1, "no_next_event")
+        if rule == "immediate_next":
+            if j < len(ev):
+                k = kinds[j]
+                if per[j] != per[i]:
+                    res = (-1, "next_other_period")
+                elif k in excl:
+                    res = (-1, "next_excluded_type")
+                elif k in outc:
+                    res = (j, None)
+                else:
+                    res = (-1, "next_not_outcome_type")
+        elif rule == "next_in_list":
+            stop = excl | {S53_OFFSIDE_TYPE}
+            while j < len(ev):
+                if per[j] != per[i]:
+                    res = (-1, "next_other_period")
+                    break
+                if kinds[j] in stop:
+                    res = (-1, "next_excluded_type")
+                    break
+                if kinds[j] in outc:
+                    res = (j, None)
+                    break
+                j += 1
+        else:
+            raise ValueError(rule)
+        out.append(res)
+    return out
+
+
+def dead_between(alive, k_pass: int, k_next: int, window: str) -> bool:
+    hi = k_next if window == "pass_to_before_next" else k_next + 1
+    if window not in _S53_ALLOWED["s53_dead_window"]:
+        raise ValueError(window)
+    return bool((~np.asarray(alive[k_pass:hi], bool)).any())
+
+
+def behind_line(end_x: float, line_x: float) -> bool:
+    """Behind-the-line pass (plan 5-3): end point deeper than L, i.e. end x < L (rotated)."""
+    return bool(end_x < line_x)
+
+
+# --- C at a point ------------------------------------------------------------
+def ppcf_at_point(point, ball_xy, att_xy, att_v, def_xy, def_v, gk_index: int, carrier_index: int,
+                  params, *, laurie_shortcuts=None, integration_start=None,
+                  exempt_ball_carrier=None, ppcf_overflow=None) -> dict:
+    """C at one point (not a cell centre), composed from obso's PPCF functions with the same
+    inputs as obso.evaluate_gk_state: offside line with the actual GK, GK lambda x3 only in
+    the box (params.gk_lambda_box_only), ball travel |r - B| / params.ball_speed."""
+    cell = np.asarray(point, dtype=np.float64).reshape(1, 2)
+    ball = np.asarray(ball_xy, dtype=np.float64)
+    keep = O.onside_mask(att_xy, def_xy, ball, carrier_index, exempt_ball_carrier=exempt_ball_carrier)
+    t_ball = np.hypot(cell[:, 0] - ball[0], cell[:, 1] - ball[1]) / params.ball_speed
+    tti_att = O.time_to_intercept(cell, np.asarray(att_xy)[keep], np.asarray(att_v)[keep], params, "attacking")
+    tti_def = O.time_to_intercept(cell, def_xy, def_v, params, "defending")
+    lam = O.defender_lambdas(cell, tti_def.shape[1], gk_index, params)
+    pa, pdf, nc = O.ppcf_from_tti(t_ball, tti_att, tti_def, lam, params,
+                                  laurie_shortcuts=laurie_shortcuts, integration_start=integration_start,
+                                  ppcf_overflow=ppcf_overflow)
+    return dict(C=float(pa[0]), C_def=float(pdf[0]), not_converged=bool(nc[0]),
+                n_offside=int((~keep).sum()))
+
+
+def s53_param_sets() -> dict:
+    """main = Spearman MAP; laurie = sigma_t, lambda, kappa from LaurieOnTracking only.
+    Both keep the GK x3-in-box rule and every other parameter (plan 5-3)."""
+    main = O.SPEARMAN_PARAMS
+    laurie = dataclasses.replace(main, sigma_t=C.LOT_SIGMA_T, lambda_att=C.LOT_LAMBDA,
+                                 kappa_def=C.LOT_KAPPA_DEF)
+    assert main.gk_lambda_box_only and laurie.gk_lambda_box_only
+    return {"main": main, "laurie": laurie}
+
+
+# --- per match ---------------------------------------------------------------
+def s53_match(md: LF.MatchData, extras: pd.DataFrame, fopts: LF.FrameOptions, opts: S53Options,
+              sync_offsets: dict | None, obso_kw: dict, frame_cond_mask=None) -> pd.DataFrame:
+    """One row per PASS event with the exclusion reason (None = used), label and C per set.
+
+    sync_offsets: {(match_id, period): offset_s} from 5-2 (G-12/G-66); None raises.
+    obso_kw: laurie_shortcuts (G-17), integration_start (G-45), exempt_ball_carrier (G-18),
+    ppcf_overflow (G-46); obso raises on None values.
+    """
+    if sync_offsets is None:
+        raise NotImplementedError("G-12/G-66 pending: s53_match(sync_offsets=...) (5-2 offset table)")
+    population = require53(opts, "s53_pass_population")
+    next_rule = require53(opts, "s53_next_event")
+    missing_owner = require53(opts, "s53_missing_owner")
+    tie = require53(opts, "s53_frame_tie")
+    window = require53(opts, "s53_dead_window")
+    def_rule = require53(opts, "s53_defending_team")
+    carrier_rule = require53(opts, "s53_carrier")
+    fix = LF.require(fopts, "fix_misassigned_period")
+    rule = LF.require(fopts, "player_count_rule")
+    polyorder = LF.require(fopts, "sg_polyorder")
+    clip = LF.require(fopts, "speed_clip")
+    if population == "analysis_frame_conditions" and frame_cond_mask is None:
+        raise ValueError("analysis_frame_conditions needs frame_cond_mask (3-3 conditions per frame)")
+
+    ev = s53_events(md, extras, fix)
+    per = ev["period"].to_numpy()
+    off = np.zeros(len(ev))
+    for p in np.unique(per):
+        key = (md.mid, int(p))
+        if key not in sync_offsets:
+            raise KeyError(f"sync_offsets has no entry for {key}")
+        off[per == p] = float(sync_offsets[key])
+    k_ev = s53_nearest_frame(md.period, md.ts, per, ev["ts"].to_numpy() + off, tie)
+
+    gk = LF.identify_goalkeepers(md.team_of, md.positions, md.starting)
+    flip, _ = LF.gk_flip_table(md.X, md.period, md.alive, gk)
+    cards = LF.dismissals(ev) if rule == "red_card_adjusted" else []
+    exp = LF.expected_counts(md.period, md.ts, cards, rule)
+    gk_ok, cnt_ok = LF.missing_filter(md.X, md.team_of, gk, exp)
+    runs = [r for r in LF.contiguous_runs(md.alive, md.period, md.frame_id)
+            if r[1] - r[0] >= C.MIN_SEGMENT_FRAMES]
+    VX, VY, _ = LF.sg_velocity(md.X, md.Y, runs, polyorder, clip, md.fps)
+    pidx = {str(p): i for i, p in enumerate(md.pids)}
+    sets = s53_param_sets()
+
+    is_pass = (ev["kind"] == "PASS").to_numpy()
+    pass_rows = np.where(is_pass)[0]
+    nxt = find_next_events(ev, pass_rows, next_rule)
+    rows = []
+    for i, (j, reason) in zip(pass_rows, nxt):
+        r = dict(match_id=md.mid, event_row=int(i), orig_index=int(ev.at[i, "orig_index"]),
+                 period=int(per[i]), ts=float(ev.at[i, "ts"]), pass_team=int(ev.at[i, "team"]),
+                 set_piece=ev.at[i, "set_piece"] if isinstance(ev.at[i, "set_piece"], str) else None,
+                 k_pass=int(k_ev[i]), next_row=int(j),
+                 next_kind=ev.at[j, "kind"] if j >= 0 else None, k_next=int(k_ev[j]) if j >= 0 else -1,
+                 reason=None, behind=False, label=np.nan, team_mismatch=False)
+        rows.append(r)
+        kp = r["k_pass"]
+        if isinstance(r["set_piece"], str):
+            r["reason"] = "set_piece"
+            continue
+        if kp < 0:
+            r["reason"] = "no_pass_frame"
+            continue
+        if population == "analysis_frame_conditions" and not bool(frame_cond_mask[kp]):
+            r["reason"] = "not_analysis_frame"
+            continue
+        if reason is not None:
+            r["reason"] = reason
+            continue
+        kn = r["k_next"]
+        if kn < kp:
+            r["reason"] = "next_frame_before_pass"
+            continue
+        if dead_between(md.alive, kp, kn, window):
+            r["reason"] = "dead_before_next"
+            continue
+        if not (gk_ok[kp] and cnt_ok[kp]):
+            r["reason"] = "player_filter"
+            continue
+        own = int(md.own[kp])
+        if def_rule == "opponent_of_passer":
+            dfn = 1 - r["pass_team"] if r["pass_team"] >= 0 else -1
+        elif own >= 0:
+            dfn = 1 - own
+        elif missing_owner == "opponent_of_event_team" and r["pass_team"] >= 0:
+            dfn = 1 - r["pass_team"]
+        else:
+            dfn = -1
+        if dfn < 0:
+            r["reason"] = "no_defending_team"
+            continue
+        att = 1 - dfn
+        r["team_mismatch"] = bool(own >= 0 and own != r["pass_team"])
+        f = bool(flip[(dfn, r["period"])])
+        bx, by = LF.rotate_xy(md.BX[kp], md.BY[kp], f)
+        ex, ey = LF.rotate_xy(md.BX[kn], md.BY[kn], f)
+        if not np.isfinite([bx, by, ex, ey]).all():
+            r["reason"] = "ball_missing"
+            continue
+        X, Y = LF.rotate_xy(md.X[kp], md.Y[kp], f)
+        vx, vy = LF.rotate_vel(VX[kp], VY[kp], f)
+        present = np.isfinite(md.X[kp])
+        a_idx = np.where(present & (md.team_of == att))[0]
+        d_idx = np.where(present & (md.team_of == dfn))[0]
+        field = d_idx[d_idx != gk[dfn]]
+        line = float(np.min(X[field]))
+        r.update(ball_x=float(bx), ball_y=float(by), end_x=float(ex), end_y=float(ey), L=line)
+        r["behind"] = behind_line(float(ex), line)
+        if not r["behind"]:
+            r["reason"] = "not_behind_line"
+            continue
+        if not np.isfinite(np.r_[vx[a_idx], vy[a_idx], vx[d_idx], vy[d_idx]]).all():
+            r["reason"] = "velocity_missing"
+            continue
+        if carrier_rule == "passer":
+            c = pidx.get(str(ev.at[i, "pid"]), -1)
+            hit = np.where(a_idx == c)[0]
+            if len(hit) != 1:
+                r["reason"] = "carrier_missing"
+                continue
+            ci = int(hit[0])
+        else:
+            ci = int(np.argmin(np.hypot(X[a_idx] - bx, Y[a_idx] - by)))
+        out_team = int(ev.at[r["next_row"], "outcome_team"])
+        if out_team < 0:
+            r["reason"] = "next_no_team"
+            continue
+        r["label"] = float(out_team == att)
+        gki = int(np.where(d_idx == gk[dfn])[0][0])
+        att_xy = np.c_[X[a_idx], Y[a_idx]]
+        def_xy = np.c_[X[d_idx], Y[d_idx]]
+        att_v, def_v = np.c_[vx[a_idx], vy[a_idx]], np.c_[vx[d_idx], vy[d_idx]]
+        for name, prm in sets.items():
+            res = ppcf_at_point((ex, ey), (bx, by), att_xy, att_v, def_xy, def_v, gki, ci, prm, **obso_kw)
+            r[f"C_{name}"] = res["C"]
+            r[f"Cdef_{name}"] = res["C_def"]
+            r[f"nc_{name}"] = res["not_converged"]
+        r["n_offside"] = res["n_offside"]
+    return pd.DataFrame(rows)
+
+
+# --- metrics -----------------------------------------------------------------
+def auc_score(y, p) -> float:
+    """Mann-Whitney AUC with average ranks for ties (NaN if one class is empty)."""
+    y = np.asarray(y, dtype=np.float64)
+    p = np.asarray(p, dtype=np.float64)
+    n1, n0 = int((y == 1).sum()), int((y == 0).sum())
+    if n1 == 0 or n0 == 0:
+        return float("nan")
+    ranks = pd.Series(p).rank(method="average").to_numpy()
+    return float((ranks[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
+
+
+def log_loss(y, p, eps: float) -> float:
+    y = np.asarray(y, dtype=np.float64)
+    p = np.clip(np.asarray(p, dtype=np.float64), eps, 1.0 - eps)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ll = -(y * np.log(p) + (1.0 - y) * np.log1p(-p))
+    ll = np.where((y == 1) & (p == 1.0) | (y == 0) & (p == 0.0), 0.0, ll)
+    return float(np.mean(ll))
+
+
+def calibration_table(y, p, mode: str, n_bins: int = S53_CALIB_BINS) -> pd.DataFrame:
+    y = np.asarray(y, dtype=np.float64)
+    p = np.asarray(p, dtype=np.float64)
+    if mode == "equal_width":
+        edges = np.linspace(0.0, 1.0, n_bins + 1)
+    elif mode == "quantile":
+        edges = np.quantile(p, np.linspace(0.0, 1.0, n_bins + 1))
+    else:
+        raise ValueError(mode)
+    b = np.clip(np.searchsorted(edges, p, side="right") - 1, 0, n_bins - 1)
+    rows = []
+    for k in range(n_bins):
+        m = b == k
+        rows.append(dict(bin=k, lo=float(edges[k]), hi=float(edges[k + 1]), n=int(m.sum()),
+                         mean_pred=float(p[m].mean()) if m.any() else np.nan,
+                         obs_rate=float(y[m].mean()) if m.any() else np.nan))
+    return pd.DataFrame(rows)
+
+
+def s53_metrics(tab: pd.DataFrame, opts: S53Options) -> dict:
+    eps = require53(opts, "s53_logloss_clip")
+    calib = require53(opts, "s53_calib_bins")
+    used = tab[tab["reason"].isna()]
+    y = used["label"].to_numpy(float)
+    out = dict(n=int(len(used)), n_pos=int((y == 1).sum()), sets={})
+    for s in S53_SET_NAMES:
+        p = used[f"C_{s}"].to_numpy(float)
+        out["sets"][s] = dict(
+            auc=auc_score(y, p), log_loss=log_loss(y, p, eps),
+            n_p0=int((p == 0).sum()), n_p1=int((p == 1).sum()),
+            n_not_converged=int(used[f"nc_{s}"].sum()), mean_pred=float(p.mean()) if len(p) else np.nan,
+            calibration=calibration_table(y, p, calib))
+    return out
+
+
+def select_set(metrics: dict, opts: S53Options) -> str:
+    """Set with the smaller log loss (plan 5-3; AUC is reported but never decides)."""
+    tie = require53(opts, "s53_tie_rule")
+    a, b = (metrics["sets"][s]["log_loss"] for s in S53_SET_NAMES)
+    if a == b:
+        if tie == "stop":
+            raise S53TieUnresolved(f"equal log loss {a} for both sets (question needed)")
+        return "main"
+    return S53_SET_NAMES[0] if a < b else S53_SET_NAMES[1]
+
+
+def s53_exclusion_counts(tab: pd.DataFrame) -> dict:
+    return {str(k): int(v) for k, v in tab["reason"].fillna("used").value_counts().items()}
+
+
+# --- run and persistence -------------------------------------------------------
+def save_s53(per_pass: pd.DataFrame, metrics: dict, selected, opts: S53Options, fopts: LF.FrameOptions,
+             obso_kw: dict, out_dir: Path = CHECK_DIR_S07) -> dict:
+    """Per-pass CSV and a JSON summary. Default output is data/cache (undecided switches);
+    use S53_OUT_FINAL only after every switch is decided."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pp = out_dir / "s53_passes.csv"
+    per_pass.to_csv(pp, index=False)
+    summ = dict(options=opts, frame_options=fopts, obso_kw=obso_kw, selected=selected,
+                exclusions=s53_exclusion_counts(per_pass),
+                metrics={k: v for k, v in metrics.items() if k != "sets"},
+                sets={s: {k: v for k, v in m.items()} for s, m in metrics["sets"].items()})
+    js = save_s05_json(summ, out_dir / "s53_summary.json")
+    return dict(passes=pp, summary=js)
+
+
+def run_s53(mids, fopts: LF.FrameOptions, opts: S53Options, sync_offsets: dict | None,
+            obso_kw: dict, out_dir: Path = CHECK_DIR_S07, frame_cond_masks: dict | None = None) -> dict:
+    """5-3 over matches, one at a time (per-match CSV kept for resuming)."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    parts = []
+    for m in mids:
+        part = out_dir / f"s53_{m}.csv"
+        if part.exists():
+            parts.append(pd.read_csv(part))
+            continue
+        md = LF.load_match(m)
+        tab = s53_match(md, load_event_extras(m), fopts, opts, sync_offsets, obso_kw,
+                        None if frame_cond_masks is None else frame_cond_masks[m])
+        del md
+        tab.to_csv(part, index=False)
+        parts.append(tab)
+    per_pass = pd.concat(parts, ignore_index=True)
+    per_pass["reason"] = per_pass["reason"].where(per_pass["reason"].notna(), None)
+    metrics = s53_metrics(per_pass, opts)
+    selected = select_set(metrics, opts)
+    paths = save_s53(per_pass, metrics, selected, opts, fopts, obso_kw, out_dir)
+    return dict(per_pass=per_pass, metrics=metrics, selected=selected, paths=paths)
 
 
 def main(argv=None):
