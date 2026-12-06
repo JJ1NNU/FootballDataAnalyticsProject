@@ -25,7 +25,7 @@
 - 코드 `scripts/gk_sweeper/validate.py`(`run_s05`, `export_s05_report`), 결정값 `decided.py`의 `S05_SYNC`. 테스트 `tests/test_validate_s05.py` 포함 pytest 68개 통과(`log/2026-12-07.md`).
 - 커밋 `5c6c669`(S05 본 실행, G-67 앞 프레임 규칙 반영). 실행 중 총괄이 G-67을 `nearest_frame`·`rotate_events`·5-2에 넣었고, S02 결과에는 영향이 없음을 확인했다.
 - 데이터: 5-1은 7경기 553,105프레임(팀마다 같은 프레임을 씀), 5-2는 패스 6,062개. 클라우드 CPU(FP64). 소요는 경기별 0.7~0.8 s, 합 5.1 s(`s05_<경기>.json`의 `seconds`).
-- 산출물: `data/derived/gk_sweeper/s05_coords.json`, `s05_sync.json`(시차 표 `offsets`), 표 `report/tables/E04-coords.csv`·`E04-sync.csv`·`E04-sync-curves.csv`(하프 × 시차 101점 곡선). 독립 감사 기록은 아직 없다.
+- 산출물: `data/derived/gk_sweeper/s05_coords.json`, `s05_sync.json`(시차 표 `offsets`), 표 `report/tables/E04-coords.csv`·`E04-sync.csv`·`E04-sync-curves.csv`(하프 × 시차 101점 곡선). 독립 감사(spec-auditor, 2026-12-07)에서 7경기 전부를 프로젝트 코드 없이 다시 계산해 5-1 28칸·5-2 14하프·오프셋 표가 모두 산출물과 일치했고, pytest 68개가 통과했다(`orchestration/log/2026-12-07.md`).
 
 ## ④ 결과
 **5-1 좌표**(`tables/E04-coords.csv`, 28개 팀·하프)

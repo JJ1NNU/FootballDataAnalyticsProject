@@ -50,7 +50,7 @@
 | S02 | 분석 프레임 적재 (3절) | data-engineer | E01 | 완료(12-07, 감사 통과, E01) |
 | S03 | StatsBomb 학습 부품 (4-3) | stat-modeler | E02 | 완료(12-07, 감사 통과·pkl 수정, E02) |
 | S04 | c·s_w 추정 (4-4) | stat-modeler | E03 | 본 실행 중 |
-| S05 | 좌표·동기화 검증 (5-1·5-2) | data-engineer | E04 | 완료(12-07, E04 작성 대기) |
+| S05 | 좌표·동기화 검증 (5-1·5-2) | data-engineer | E04 | 완료(12-07, 감사 통과, E04) |
 | S06 | OBSO CPU 기준 구현 (4-1·4-2·4-4) | obso-engineer | E05 | 스위치 구현·감사 완료, 질의 대기 |
 | S07 | C 검증·주 설정 확정 (5-3) | obso-engineer | E06 | 스위치 구현 완료, G-68 질의 대기 |
 | S08 | b 선택 (4-4) | stat-modeler | E07 | 스위치 구현 완료, 질의 대기 |
