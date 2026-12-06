@@ -1,0 +1,100 @@
+{
+ "options": {
+  "optimizer": "grid_then_lbfgsb",
+  "boundary_rule_detail": "r2_recommended",
+  "bootstrap": "r2_recommended",
+  "radius_variant_refit_xg": true,
+  "lbfgsb_abnormal": "accept_small_projected_grad",
+  "report_sw_at_fallback_ci": true,
+  "likelihood_xg_extrap": "main_rules"
+ },
+ "data_info": {
+  "radius": 4.0,
+  "gk_speed": 5.0,
+  "v_shot": 20.0,
+  "counts": {
+   "common": 51899,
+   "set": 39931,
+   "set_goals": 2859,
+   "empty": 427,
+   "empty_goals": 155,
+   "mid": 11541,
+   "mid_goals": 2299
+  },
+  "n_even": 5830,
+  "goals_even": 1182,
+  "n_matches_even": 1304,
+  "n_odd_unused": 5711,
+  "t_need_zero_share": 0.0,
+  "likelihood_xg_extrap": "main_rules",
+  "rho_set": 33.94132692175595,
+  "rho_empty": 64.89471861261254,
+  "n_beyond_rho_set": 132,
+  "n_beyond_rho_empty": 3,
+  "n_excluded_beyond_rho": 0,
+  "elapsed_s": 1640.1429042816162
+ },
+ "estimate": {
+  "c": -2.0,
+  "s_w": 0.8554595294603765,
+  "loglik": -2505.000727702578,
+  "grid_c": -2.0,
+  "grid_s_w": 0.86,
+  "grid_loglik": -2505.0038301794343
+ },
+ "loglik_w0": -2890.1380624032545,
+ "c_boundary": "lower",
+ "s_w_boundary": null,
+ "main_rule": "c_fallback",
+ "c_main": -0.7,
+ "s_w_main": 0.6359821969619566,
+ "loglik_main": -2509.9985408736675,
+ "boundary_variant": {
+  "c": -2.0,
+  "s_w": 0.8554595294603765,
+  "loglik": -2505.000727702578
+ },
+ "bootstrap": {
+  "n_boot": 1000,
+  "seed": 2026,
+  "c_ci": [
+   -2.0,
+   -1.87005049808766
+  ],
+  "s_w_ci": [
+   0.7282272310802138,
+   1.0069016559784219
+  ],
+  "rho": -0.17753205558078972,
+  "n_interior": 37,
+  "rho_interior": -0.5621875949754388,
+  "n_c_on_bound": 963,
+  "n_s_w_on_bound": 0,
+  "c_lower_bound_share": 0.963,
+  "c_upper_bound_share": 0.0,
+  "s_w_lower_bound_share": 0.0,
+  "s_w_upper_bound_share": 0.0,
+  "optimizer_stats": {},
+  "s_w_at_c_fallback_ci": [
+   0.5349143775702516,
+   0.7636913700052342
+  ]
+ },
+ "c_sensitivity": [
+  -1.0,
+  -0.39999999999999997
+ ],
+ "c_sensitivity_rule": "pm0.3_after_fallback",
+ "optimizer_settings": {
+  "method": "L-BFGS-B",
+  "gtol": 1e-05,
+  "ftol": 2.220446049250313e-09,
+  "maxiter": 15000,
+  "grid_step": 0.01,
+  "abnormal_pgrad_tol": 0.001
+ },
+ "point_optimizer_stats": {},
+ "notes": [
+  "c estimate on the lower bound -> c = -0.7 (plan 4-4)."
+ ]
+}

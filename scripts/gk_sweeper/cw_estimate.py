@@ -611,10 +611,11 @@ S04_SETTINGS = {
 }
 
 
-def _summary_row(tag: str, res: CWResult) -> dict:
-    b, e, di = res.bootstrap, res.estimate, res.data_info
-    st = res.bootstrap.get("optimizer_stats") or {}
-    abn_point = int(res.point_optimizer_stats.get("abnormal_accepted", 0))
+def _summary_row(tag: str, d: dict) -> dict:
+    """One table row from a saved cw_<tag>.json (= asdict(CWResult))."""
+    b, e, di = d["bootstrap"], d["estimate"], d["data_info"]
+    st = b.get("optimizer_stats") or {}
+    abn_point = int((d.get("point_optimizer_stats") or {}).get("abnormal_accepted", 0))
     sf = b.get("s_w_at_c_fallback_ci", (np.nan, np.nan))
     return {
         "setting": tag, "radius_m": di["radius"], "gk_speed_mps": di["gk_speed"],
@@ -623,9 +624,9 @@ def _summary_row(tag: str, res: CWResult) -> dict:
         "goals_even": di["goals_even"], "n_matches_even": di["n_matches_even"],
         "rho_set_m": di["rho_set"],
         "joint_c": e["c"], "joint_s_w": e["s_w"], "joint_loglik": e["loglik"],
-        "c_boundary": res.c_boundary or "", "s_w_boundary": res.s_w_boundary or "",
-        "main_rule": res.main_rule, "c_main": res.c_main, "s_w_main": res.s_w_main,
-        "loglik_main": res.loglik_main, "loglik_w0": res.loglik_w0,
+        "c_boundary": d["c_boundary"] or "", "s_w_boundary": d["s_w_boundary"] or "",
+        "main_rule": d["main_rule"], "c_main": d["c_main"], "s_w_main": d["s_w_main"],
+        "loglik_main": d["loglik_main"], "loglik_w0": d["loglik_w0"],
         "c_ci_lo": b["c_ci"][0], "c_ci_hi": b["c_ci"][1],
         "s_w_ci_lo": b["s_w_ci"][0], "s_w_ci_hi": b["s_w_ci"][1],
         "s_w_at_c_fallback_ci_lo": sf[0], "s_w_at_c_fallback_ci_hi": sf[1],
@@ -636,8 +637,8 @@ def _summary_row(tag: str, res: CWResult) -> dict:
         "s_w_upper_bound_share": b["s_w_upper_bound_share"],
         "abnormal_accepted_point": abn_point,
         "abnormal_accepted_boot": int(st.get("abnormal_accepted", 0)),
-        "c_sens_lo": res.c_sensitivity[0], "c_sens_hi": res.c_sensitivity[1],
-        "c_sens_rule": res.c_sensitivity_rule, "n_boot": b["n_boot"],
+        "c_sens_lo": d["c_sensitivity"][0], "c_sens_hi": d["c_sensitivity"][1],
+        "c_sens_rule": d["c_sensitivity_rule"], "n_boot": b["n_boot"], "elapsed_s": di.get("elapsed_s", np.nan),
     }
 
 
@@ -709,16 +710,41 @@ def _figures(grid: _Grid, L: np.ndarray, res: CWResult, samples: dict, fig_dir: 
     return paths
 
 
+def write_tables(out_dir: Path = MODELS_DIR, report_dir: Path = REPORT_DIR) -> pd.DataFrame:
+    """E03-estimate.csv (main) and E03-variants.csv from the saved cw_<tag>.json files."""
+    rows = []
+    for tag in S04_SETTINGS:
+        p = Path(out_dir) / f"cw_{tag}.json"
+        if p.exists():
+            with open(p) as fh:
+                rows.append(_summary_row(tag, json.load(fh)))
+    df = pd.DataFrame(rows)
+    tab = Path(report_dir) / "tables"
+    tab.mkdir(parents=True, exist_ok=True)
+    if (df["setting"] == "main").any():
+        df.loc[df["setting"] == "main"].T.rename_axis("item").to_csv(
+            tab / "E03-estimate.csv", header=["main"])
+    df.to_csv(tab / "E03-variants.csv", index=False)
+    return df
+
+
 def run_s04(opts: CWOptions, out_dir: Path = MODELS_DIR, report_dir: Path = REPORT_DIR,
-            tags=tuple(S04_SETTINGS), n_boot: int | None = None) -> dict:
-    """Plan 4-4 main estimate and the S04 5-6 variants; saves models, tables, figures."""
+            tags=tuple(S04_SETTINGS), n_boot: int | None = None,
+            skip_existing: bool = True) -> dict:
+    """Plan 4-4 main estimate and the S04 5-6 variants; saves models, tables, figures.
+
+    Each setting is saved as soon as it finishes; with ``skip_existing`` a rerun
+    resumes from the settings whose cw_<tag>.json is missing (CLAUDE.md: resumable).
+    """
     import time
 
     t0 = time.time()
     comp = load_components()
     shots = common_filter(load_shots())
-    rows, timing, out = [], {}, {}
+    timing, out = {}, {}
     for tag in tags:
+        if skip_existing and (Path(out_dir) / f"cw_{tag}.json").exists():
+            continue
         t = time.time()
         radius, gk_speed = S04_SETTINGS[tag]
         data, _ = build_cw_data(shots, comp, opts, radius=radius, gk_speed=gk_speed)
@@ -728,7 +754,6 @@ def run_s04(opts: CWOptions, out_dir: Path = MODELS_DIR, report_dir: Path = REPO
         res.data_info["elapsed_s"] = timing[tag]
         samples = {k: np.asarray(v) for k, v in res.bootstrap["samples"].items()}
         out[tag] = save_cw_result(res, out_dir, tag=tag)
-        rows.append(_summary_row(tag, res))
         if tag == "main":
             L = grid.surface()
             np.savez(Path(out_dir) / "cw_main_surface.npz", c=grid.c, s_w=grid.s, loglik=L)
@@ -737,11 +762,8 @@ def run_s04(opts: CWOptions, out_dir: Path = MODELS_DIR, report_dir: Path = REPO
             _surface_table(grid, L, res).to_csv(tab / "E03-loglik-surface.csv", index=False)
             out["figures"] = _figures(grid, L, res, samples, Path(report_dir) / "figures")
         del grid
-    df = pd.DataFrame(rows)
-    tab = Path(report_dir) / "tables"
-    tab.mkdir(parents=True, exist_ok=True)
-    df.loc[df["setting"] == "main"].T.rename_axis("item").to_csv(tab / "E03-estimate.csv", header=["main"])
-    df.to_csv(tab / "E03-variants.csv", index=False)
+        print(f"{tag}: {timing[tag]:.0f} s", flush=True)
+    df = write_tables(out_dir, report_dir)
     timing["total_s"] = time.time() - t0
     return {"summary": df, "paths": out, "timing": timing}
 
