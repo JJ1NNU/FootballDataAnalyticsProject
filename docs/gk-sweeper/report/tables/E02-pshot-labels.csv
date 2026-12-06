@@ -1,0 +1,19 @@
+reason,count
+decide_Pass,223389
+decide_Miscontrol,8376
+decide_Dispossessed,6806
+decide_Shot,6099
+possession_end,4361
+oolist_self_Foul Won,3942
+oolist_opp_Ball Recovery,491
+oolist_opp_Block,453
+other_touch_opp_Carry,450
+other_touch_mate_Carry,298
+other_touch_opp_Pass,246
+oolist_opp_Clearance,194
+oolist_opp_Interception,169
+other_touch_mate_Pass,118
+match_end,90
+other_touch_opp_Miscontrol,35
+other_touch_mate_Shot,17
+oolist_opp_Goal Keeper,12

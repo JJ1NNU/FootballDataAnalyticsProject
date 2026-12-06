@@ -1,0 +1,9 @@
+sample,definition,n,positives,plan_n,match
+common,xG common filter,51899,5313,51899,True
+set,GK in triangle and GK-G <= 6 m,46825,3776,46825,True
+empty,GK outside triangle and GK-G >= 10 m,427,155,427,True
+mid,M = common - set - empty,4647,1382,4647,True
+mid_tri_6_10,"M: in triangle, 6 < GK-G < 10 m",2474,578,2474,True
+mid_out_lt10,"M: outside triangle, GK-G < 10 m",1606,691,1606,True
+mid_tri_ge10,"M: in triangle, GK-G >= 10 m",567,113,567,True
+pshot_receipts,"EPL 2015/16 successful receipts, non-set-piece pass",255546,6099,255546,True
