@@ -80,8 +80,7 @@ COMBOS = {
 # GK_TORCH_FAST=1: only two representative combinations (shortcuts on with the decided
 # switches, and the shortcut-free 'zero' start that showed the most decision flips).
 FAST_COMBOS = ("LT_ET_BT_keep_proj", "LF_zero_ET_BT_norm")
-if os.environ.get("GK_TORCH_FAST") == "1":
-    COMBOS = {k: COMBOS[k] for k in FAST_COMBOS}
+CHECK_COMBOS = (FAST_COMBOS if os.environ.get("GK_TORCH_FAST") == "1" else tuple(COMBOS))
 SCORE = dict(c=-0.7, s_w=0.3, b=0.25)
 METRIC_KEYS_EXACT = ("d_star", "d_hi", "d_lo", "d_top", "censored_right", "censored_left", "shape")
 METRIC_KEYS_CONT = ("O_star", "O_min", "delta_O", "R", "delta_d", "E")
@@ -96,7 +95,8 @@ def frames():
 def computed(frames):
     ps, xs, xe = _fake_models()
     out = {}
-    for name, sw in COMBOS.items():
+    for name in CHECK_COMBOS:
+        sw = COMBOS[name]
         ref = [obso.counterfactual_curve(f, ps, xs, xe, **SCORE, **sw) for f in frames]
         got = ot.counterfactual_curves(frames, ps, xs, xe, **SCORE, batch_size=7, **sw)
         out[name] = (ref, got)
@@ -109,7 +109,7 @@ def _err(a, b):
     return d, d / np.maximum(np.abs(b), 1e-300)
 
 
-@pytest.mark.parametrize("name", list(COMBOS))
+@pytest.mark.parametrize("name", CHECK_COMBOS)
 def test_matches_cpu_reference(computed, name):
     ref, got = computed[name]
     o_ref = np.concatenate([np.r_[r["O"], r["O_obs"]] for r in ref])
@@ -139,7 +139,7 @@ def test_matches_cpu_reference(computed, name):
             assert r[k] == g[k]
 
 
-@pytest.mark.parametrize("name", list(COMBOS))
+@pytest.mark.parametrize("name", CHECK_COMBOS)
 def test_curve_metrics_match(computed, name):
     ref, got = computed[name]
     worst = 0.0
