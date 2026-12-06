@@ -43,7 +43,6 @@ Convergence failure has no remedy in the plan -> RuntimeError.
 from __future__ import annotations
 
 import json
-import pickle
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -62,6 +61,7 @@ from .models_sb import (
     common_filter,
     fit_xg_components,
     goal_distance,
+    load_components,
     load_shots,
     opening_angle,
     predict_xg_empty,
@@ -601,23 +601,6 @@ def save_cw_result(res: CWResult, out_dir: Path = MODELS_DIR, tag: str = "r6") -
 # ---------------------------------------------------------------------------
 # S04 driver: main estimate + 5-6 variants (radius {4, 8} m, GK speed {4, 7} m/s)
 # ---------------------------------------------------------------------------
-class _SBUnpickler(pickle.Unpickler):
-    """sb_components.pkl was written from ``python -m`` (classes under ``__main__`` /
-    ``scripts.gk_sweeper``); map them back to the package modules."""
-
-    def find_class(self, module, name):
-        if module == "__main__":
-            module = "gk_sweeper.models_sb"
-        elif module.startswith("scripts.gk_sweeper"):
-            module = module[len("scripts."):]
-        return super().find_class(module, name)
-
-
-def load_sb_components(path: Path = MODELS_DIR / "sb_components.pkl") -> SBComponents:
-    with open(path, "rb") as fh:
-        return _SBUnpickler(fh).load()
-
-
 # tag -> (radius, gk_speed); 'main' is the plan 4-4 setting, the rest are 5-6 variants
 S04_SETTINGS = {
     "main": (cfg.A_RADIUS, cfg.GK_SPEED),
@@ -732,7 +715,7 @@ def run_s04(opts: CWOptions, out_dir: Path = MODELS_DIR, report_dir: Path = REPO
     import time
 
     t0 = time.time()
-    comp = load_sb_components()
+    comp = load_components()
     shots = common_filter(load_shots())
     rows, timing, out = [], {}, {}
     for tag in tags:
