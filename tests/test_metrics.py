@@ -20,12 +20,32 @@ def test_u_shape_interior():
 
 
 def test_tie_picks_smallest_depth():
+    # D-039: relative tie, O(d) - min O < 1e-5 * min O (here 1e-5 * 0.02 = 2e-7).
     O = np.full(D.size, 0.02)
-    O[4] = 0.02 - 5e-7  # within TIE_TOL of the others -> ties
+    O[4] = 0.02 - 1.5e-7  # within the relative tolerance -> ties
     m = curve_metrics(D, O)
     assert m["d_star"] == 1
-    O[4] = 0.02 - 2e-6  # beyond TIE_TOL -> unique minimum
+    O[4] = 0.02 - 3e-7  # beyond it -> unique minimum
     assert curve_metrics(D, O)["d_star"] == 9
+
+
+def test_tie_is_relative_on_small_curves():
+    # A curve of size ~1e-6: an absolute 1e-6 tolerance (old D-021) would tie every
+    # depth and pick d = 1; the relative rule picks the actual minimum.
+    O = 1e-6 + 1e-8 * np.abs(D - 13)
+    m = curve_metrics(D, O)
+    assert m["d_star"] == 13 and m["O_star"] == m["O_min"] == pytest.approx(1e-6)
+    O2 = O.copy()
+    O2[0] = 1e-6 * (1 + 0.5e-5)  # relative gap 5e-6 < 1e-5 -> ties with d = 13
+    assert curve_metrics(D, O2)["d_star"] == 1
+    O2[0] = 1e-6 * (1 + 2e-5)  # relative gap 2e-5 -> no tie
+    assert curve_metrics(D, O2)["d_star"] == 13
+
+
+def test_tie_zero_minimum():
+    O = np.full(D.size, 0.01)
+    O[6] = 0.0
+    assert curve_metrics(D, O)["d_star"] == 13
 
 
 def test_censoring_flags():

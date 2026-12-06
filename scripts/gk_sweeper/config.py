@@ -102,6 +102,7 @@ BALL_SPEED = 15.0  # plan 4-2 (m/s, ball travel |r - B| / 15)
 PPCF_DT = 0.04  # plan 4-2 (integration step, s)
 PPCF_T_MAX = 10.0  # plan 4-2 (s)
 PPCF_CONVERGENCE = 0.99  # plan 4-2
+FP64_RECOMPUTE_MARGIN = 1e-5  # plan 8, D-041 (GPU rows this close to a PPCF decision -> FP64)
 OFFSIDE_TOLERANCE = 0.2  # plan 4-2 (exclude attackers with x < line - 0.2 m)
 T_SIGMA = 23.9  # plan 4-2 (m, Spearman 2018)
 T_ALPHA = 1.04  # plan 4-2 (C^alpha)
@@ -159,7 +160,7 @@ B_FALLBACK = 0.25  # plan 4-4
 # ---------------------------------------------------------------------------
 # 4-5. Per-frame metrics
 # ---------------------------------------------------------------------------
-TIE_TOL = 1e-6  # plan 4-5, D-021
+TIE_REL = 1e-5  # plan 4-5, D-039: tie if O(d) - min O < 1e-5 * min O (replaces TIE_TOL, D-021)
 DELTA = 0.10  # plan 4-5
 EPSILON = 1e-4  # plan 4-5 (goals)
 R_DENOM_FLOOR = 1e-4  # plan 4-5 (R = dO / max(min O, 1e-4))
@@ -188,7 +189,8 @@ PILOT_FALLBACK_SAMPLE_S = 2.0  # plan 4-7
 PILOT_TOTAL_LIMIT_H = 24.0  # plan 4-7
 PILOT_FALLBACK_DEPTH_STEP = 4.0  # plan 4-7
 PILOT_C_MAX_DIFF = 0.01  # plan 4-7
-GPU_CPU_TOL = 1e-7  # plan 4-7, D-021
+GPU_CPU_REL = 1e-5  # plan 4-7, D-039: |O_gpu - O_cpu| <= 1e-5 * |O_cpu| + 1e-12
+GPU_CPU_ABS = 1e-12  # plan 4-7, D-039 (replaces GPU_CPU_TOL = 1e-7, D-021)
 PILOT_MEAN_W_D1_LIMIT = 0.05  # plan 4-7
 PILOT_R_MEDIAN_LIMIT = 0.05  # plan 4-7
 PILOT_BOUNDARY_MIN_SHARE = 0.80  # plan 4-7
@@ -215,7 +217,7 @@ S56_C_SHIFT = 0.3  # plan 5-6 (c +- 0.3 s)
 S56_A_RADIUS = (4.0, 8.0)  # plan 5-6
 S56_T_SIGMA = (14.0, 30.0)  # plan 5-6
 S56_T_ALPHA = (0.0, 2.0)  # plan 5-6
-S56_DELTA = None  # TBD (question pending): plan 5-6 lists delta but gives no values
+S56_DELTA = (0.05, 0.20)  # plan 5-6, D-035
 S56_EXPENSIVE_N_FRAMES = 2_000  # plan 5-6
 S56_GK_MAX_SPEED = (4.0, 7.0)  # plan 5-6
 S56_REACTION_TIME = (0.5, 1.0)  # plan 5-6

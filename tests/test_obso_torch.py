@@ -1,8 +1,8 @@
 """obso_torch.py (FP32) against the obso.py FP64 reference; CLI shards, chunks, resume.
 
-Comparison criterion used for pass/fail: relative |dO| <= 1e-5 * |O_cpu| + 1e-12
-(G-47 proposal). The plan 4-7 absolute criterion (1e-7) is measured and printed too
-(run with -s to see the error table).
+Comparison criterion (plan 4-7, D-039): |dO| <= 1e-5 * |O_cpu| + 1e-12. The superseded
+absolute criterion 1e-7 (D-021) is printed for information only (run with -s). The FP64
+recomputation of near-threshold PPCF rows (D-041) is on by default.
 """
 
 import json
@@ -18,7 +18,8 @@ from gk_sweeper import obso, obso_torch as ot  # noqa: E402
 from gk_sweeper import run_counterfactual as rc  # noqa: E402
 from gk_sweeper.geometry import dist_to_A  # noqa: E402
 
-REL, ABS_FLOOR, ABS_PLAN = 1e-5, 1e-12, cfg.GPU_CPU_TOL
+REL, ABS_FLOOR = cfg.GPU_CPU_REL, cfg.GPU_CPU_ABS
+OLD_ABS = 1e-7  # D-021, superseded by D-039; printed only
 N_FRAMES = 20
 
 
@@ -114,7 +115,7 @@ def test_matches_cpu_reference(computed, name):
     mw_d, _ = _err(np.concatenate([np.r_[g["mean_w"], g["mean_w_obs"]] for g in got]), mw_ref)
     print(f"\n[{name}] n={o_ref.size} O range [{o_ref.min():.2e}, {o_ref.max():.2e}] "
           f"max|dO|={d.max():.3e} max rel={rel.max():.3e} "
-          f"abs<=1e-7: {bool((d <= ABS_PLAN).all())} rel<=1e-5: "
+          f"abs<=1e-7: {bool((d <= OLD_ABS).all())} rel<=1e-5: "
           f"{bool((d <= REL * np.abs(o_ref) + ABS_FLOOR).all())} | "
           f"sumTC max|d|={tc_d.max():.2e} rel={tc_rel.max():.2e} | mean_w max|d|={mw_d.max():.2e}")
     assert np.all(d <= REL * np.abs(o_ref) + ABS_FLOOR)

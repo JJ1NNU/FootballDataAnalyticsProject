@@ -28,13 +28,15 @@ from . import config as cfg
 
 
 def curve_metrics(depths, O, *, d_obs=None, O_obs=None,
-                  tie_tol: float = cfg.TIE_TOL, delta: float = cfg.DELTA,
+                  tie_rel: float = cfg.TIE_REL, delta: float = cfg.DELTA,
                   epsilon: float = cfg.EPSILON, r_floor: float = cfg.R_DENOM_FLOOR) -> dict:
     """Per-frame metrics from a curve O(d) on the grid D (plan 4-5).
 
     depths: increasing grid D (d_top = depths[-1]); O: O(d) on D.
     d_obs, O_obs: depth used for RQ3 and O evaluated there (optional). Which d_obs
     (raw or clipped to [1, d_max]) is passed is the caller's choice (pending G-33).
+    Ties (D-039): depths with O(d) - min O < tie_rel * min O tie with the minimum and the
+    smallest such d is d*; the minimising depth itself always qualifies (also if min O = 0).
     """
     d = np.asarray(depths, dtype=np.float64)
     o = np.asarray(O, dtype=np.float64)
@@ -43,7 +45,8 @@ def curve_metrics(depths, O, *, d_obs=None, O_obs=None,
     if np.any(np.diff(d) <= 0):
         raise ValueError("depths must be strictly increasing")
     o_min = float(o.min())
-    i_star = int(np.flatnonzero(o - o_min < tie_tol)[0])  # ties -> smallest d
+    tie = (o - o_min < tie_rel * o_min) | (o == o_min)
+    i_star = int(np.flatnonzero(tie)[0])  # ties -> smallest d
     o_star = float(o[i_star])
     allow = max(delta * o_star, epsilon)
     ok = (o - o_star) <= allow
@@ -133,13 +136,15 @@ def curves_table(frames, results, variant_names=()):
         for j, d in enumerate(r["depths"]):
             row = dict(common, kind="grid", d=float(d), O=r["O"][j], sum_TC=r["sum_TC"][j],
                        mean_w=r["mean_w"][j], n_not_converged=int(r["n_not_converged"][j]),
-                       n_offside=int(r["n_offside"][j]))
+                       n_offside=int(r["n_offside"][j]),
+                       n_fp64_recomputed=int(r["n_fp64_recomputed"][j]))
             for v in variant_names:
                 row[f"O__{v}"] = r["variants"][v]["O"][j]
             rows.append(row)
         row = dict(common, kind="obs", d=float(r["d_obs_clipped"]), O=r["O_obs"],
                    sum_TC=r["sum_TC_obs"], mean_w=r["mean_w_obs"],
-                   n_not_converged=int(r["n_not_converged_obs"]), n_offside=-1)
+                   n_not_converged=int(r["n_not_converged_obs"]), n_offside=-1,
+                   n_fp64_recomputed=int(r["n_fp64_recomputed_obs"]))
         for v in variant_names:
             row[f"O__{v}"] = r["variants"][v]["O_obs"]
         rows.append(row)
@@ -290,7 +295,8 @@ def run(args) -> dict:
         df.to_parquet(tmp, index=False)
         os.replace(tmp, dest)
         meta["computed"].append({"chunk": j, "n_frames": len(fr), "seconds": round(time.time() - t0, 3),
-                                 "n_not_converged": int(df["n_not_converged"].sum())})
+                                 "n_not_converged": int(df["n_not_converged"].sum()),
+                                 "n_fp64_recomputed": int(df["n_fp64_recomputed"].sum())})
         n_new += 1
     meta["end"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     meta["complete"] = all((out / f"curves_shard{k}of{n}_chunk{j:05d}.parquet").exists()

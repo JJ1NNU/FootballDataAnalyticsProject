@@ -1,7 +1,7 @@
 """Defensive OBSO: PPCF control C, transition T, scoring S and return-failure probability w (plan 4-1, 4-2, 4-4).
 
 CPU reference implementation (numpy, FP64). The GPU port (obso_torch.py) must take the
-same inputs and reproduce these numbers (plan 4-7: max |dO| <= 1e-7).
+same inputs and reproduce these numbers (plan 4-7, D-039: |dO| <= 1e-5 * |O_cpu| + 1e-12).
 
 Coordinates follow plan 3-2: defending goal centre G = (0, 0), posts (0, +-3.66), the
 attacking team attacks towards x = 0, pitch x in [0, 105], y in [-34, 34].

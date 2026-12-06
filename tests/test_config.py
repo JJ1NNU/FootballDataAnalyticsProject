@@ -71,7 +71,7 @@ EXPECTED = {
     "B_SHOT_WINDOW_S": 3.0,
     "B_MIN_COUNT": 30,
     "B_FALLBACK": 0.25,
-    "TIE_TOL": 1e-6,
+    "TIE_REL": 1e-5,
     "DELTA": 0.10,
     "EPSILON": 1e-4,
     "R_DENOM_FLOOR": 1e-4,
@@ -85,7 +85,10 @@ EXPECTED = {
     "PILOT_N_FRAMES": 200,
     "PILOT_TIME_LIMIT_S": 0.1,
     "PILOT_C_MAX_DIFF": 0.01,
-    "GPU_CPU_TOL": 1e-7,
+    "GPU_CPU_REL": 1e-5,
+    "GPU_CPU_ABS": 1e-12,
+    "FP64_RECOMPUTE_MARGIN": 1e-5,
+    "S56_DELTA": (0.05, 0.20),
     "PILOT_MEAN_W_D1_LIMIT": 0.05,
     "V51_GK_X_RANGE": (5.0, 25.0),
     "V51_GAP_RANGE": (10.0, 35.0),
@@ -126,4 +129,9 @@ def test_tbd_values_are_unset():
     # Values not given by the plan must stay unset until a user decision.
     assert C.SG_POLYORDER is None
     assert C.EXTRAP_FLAG_B_BINS is None and C.EXTRAP_FLAG_L_BINS is None
-    assert C.S56_DELTA is None
+
+
+def test_decided_values():
+    # D-035: delta sensitivity values; D-039: relative tie / GPU criteria replace D-021.
+    assert C.S56_DELTA == (0.05, 0.20)
+    assert not hasattr(C, "TIE_TOL") and not hasattr(C, "GPU_CPU_TOL")
